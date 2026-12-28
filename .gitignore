@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+!.env.local.example
+node_modules/
+.next/
+uploads/
+*.bak
+*.zip
+*.log
+mongodump/
