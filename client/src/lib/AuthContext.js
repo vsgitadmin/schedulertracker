@@ -1,6 +1,7 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 
 const AuthContext = createContext(null);
@@ -9,6 +10,7 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null); // { username, role, birthday }
   const [loading, setLoading] = useState(true);
   const router = useRouter();
+  const qc = useQueryClient();
 
   const refresh = useCallback(async () => {
     try {
@@ -27,9 +29,10 @@ export function AuthProvider({ children }) {
 
   const login = useCallback(async (username, password) => {
     const data = await api.post("/auth/login", { username, password });
+    qc.clear(); // nothing the previous user loaded may show for this one (e.g. staff data for a client login)
     setUser(data.user);
     return data.user;
-  }, []);
+  }, [qc]);
 
   const logout = useCallback(async () => {
     await api.post("/auth/logout");

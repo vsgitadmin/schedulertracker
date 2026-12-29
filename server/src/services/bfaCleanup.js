@@ -1,4 +1,5 @@
 const { Record } = require("../models");
+const { syncCompletedLogByIds } = require("./completedLogArchiver");
 const { BFA_TYPES } = require("../utils/bfa");
 const { writeLog } = require("./logging");
 
@@ -13,10 +14,10 @@ const BFA_TYPE_RE = new RegExp(`^\\s*(${BFA_TYPES.join("|")})\\s*$`, "i");
  * changes nothing. Returns how many submissions it cleared.
  */
 async function clearBfaOnOtherTypes() {
-  const res = await Record.updateMany(
-    { bfaReceivedDate: { $ne: null }, submissionType: { $not: BFA_TYPE_RE } },
-    { $set: { bfaReceivedDate: null } }
-  );
+  const filter = { bfaReceivedDate: { $ne: null }, submissionType: { $not: BFA_TYPE_RE } };
+  const ids = await Record.distinct("legacyId", filter);
+  const res = await Record.updateMany(filter, { $set: { bfaReceivedDate: null } });
+  await syncCompletedLogByIds(ids);
   const cleared = res.modifiedCount || 0;
   if (cleared) {
     console.log(`[BFA CLEANUP] Cleared the BFA Received Date on ${cleared} submission(s) that aren't OFA / Revision / Reapproval.`);

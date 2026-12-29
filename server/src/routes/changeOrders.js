@@ -1,7 +1,7 @@
 const mongoose = require("mongoose");
 const createSafeRouter = require("../utils/safeRouter");
 const { ChangeOrder, Record, CompletedLog } = require("../models");
-const { requireAuth, requireRole } = require("../middleware/auth");
+const { requireAuth, requireRole, viewerOf } = require("../middleware/auth");
 const { writeLog } = require("../services/logging");
 const statusEngine = require("../services/statusEngine");
 const { canEditInvoiceReleased, canDeleteChangeOrders } = require("../services/settingsService");
@@ -228,7 +228,7 @@ function parsePoints(raw, existing = []) {
 function applyPoints(co, raw) {
   co.markupPoints = parsePoints(raw, co.markupPoints || []);
   const kept = new Set(co.markupPoints.map((p) => String(p._id)));
-  for (const doc of co.markupDocs || []) doc.marks = doc.marks.filter((m) => kept.has(m.questionId));
+  for (const doc of co.markupDocs || []) doc.marks = doc.marks.filter((m) => !m.questionId || kept.has(m.questionId));
 }
 
 const APP_TEXT_FIELDS = [
@@ -240,7 +240,9 @@ const APP_TEXT_FIELDS = [
   ["from", "from"],
   ["areas_revised", "areasRevised"],
   ["description", "description"],
+  ["detailed_account", "detailedAccount"],
 ];
+const APP_TEXT_MAX = { description: 2000, detailed_account: 5000 }; // others: 500
 
 /** Request body `application` (snake_case, from ChangeOrderApplicationFields) → model shape; null when not sent. */
 function parseApplication(raw, user) {
@@ -252,7 +254,7 @@ function parseApplication(raw, user) {
       .filter((r) => r.text || r.date)
       .slice(0, 20);
   const out = {};
-  for (const [key, field] of APP_TEXT_FIELDS) out[field] = str(raw[key], key === "description" ? 2000 : 500);
+  for (const [key, field] of APP_TEXT_FIELDS) out[field] = str(raw[key], APP_TEXT_MAX[key] || 500);
   out.contractDocs = rows(raw.contract_docs);
   out.shopDrawings = rows(raw.shop_drawings);
   out.savedBy = user;
@@ -271,8 +273,19 @@ function applicationRow(app) {
   return out;
 }
 
+/** The client's answers (Approve / Reject / Revise and resubmit), oldest first — see the model's clientResponses. */
+function clientResponseRows(co) {
+  return (co.clientResponses || []).map((r) => ({
+    decision: r.decision,
+    comment: r.comment || "",
+    by: r.by || "",
+    at: r.at ? new Date(r.at).toISOString() : "",
+  }));
+}
+
 function toRow(co) {
   return {
+    client_responses: clientResponseRows(co),
     application: applicationRow(co.application),
     id: String(co._id),
     project: co.project,
@@ -325,7 +338,7 @@ function toRow(co) {
 router.get("/", requireAuth, async (req, res) => {
   const project = String(req.query.project || "").trim();
   if (!project) return res.json({ change_orders: [] });
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const rows = await ChangeOrder.find({ project }).sort({ createdAt: -1 }).lean();
   const visible = await filterChangeOrdersForViewer(rows, username, role);
 
@@ -337,7 +350,7 @@ router.get("/", requireAuth, async (req, res) => {
     const approvers = approversByTeam.get(teamKey);
     // Admin/management-created COs keep the old rule: any admin/management can set approval.
     const canApprove =
-      role === "admin" || (role === "management" && (!co.requiresApproval || approvers.includes(username)));
+      req.session.role === "admin" || (role === "management" && (!co.requiresApproval || approvers.includes(username)));
     out.push({ ...toRow(co), approvers, can_approve: canApprove });
   }
   res.json({ change_orders: out });
@@ -355,7 +368,7 @@ const APPROVAL_REMINDER_AFTER_DAYS = 5;
  * their own.
  */
 router.get("/reminders", requireRole("admin", "management", "team_lead"), async (req, res) => {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const today = statusEngine.todayUTC();
   const cutoff = new Date(today.getTime() - APPROVAL_REMINDER_AFTER_DAYS * 86400000);
   const query = { requiresApproval: true, approval: "Pending" };
@@ -1004,3 +1017,6 @@ module.exports = router;
 // Reused by the project Weekly Status export (routes/projects.js) so its CO section
 // shows the same team-scoped set as the project page.
 module.exports.filterChangeOrdersForViewer = filterChangeOrdersForViewer;
+// The client portal's CO rows (routes/clientPortal.js toCoRow): the application PDF details and the client's answers.
+module.exports.applicationRow = applicationRow;
+module.exports.clientResponseRows = clientResponseRows;

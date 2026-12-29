@@ -1,20 +1,21 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import AppLayout from "../../components/AppLayout";
 import PageHero from "../../components/PageHero";
 import { useReminders } from "../../hooks/useReminders";
 import { useAuth } from "../../lib/AuthContext";
 import { TentativeCell } from "../../components/TentativeDate";
+import { isAdminView } from "../../lib/roles";
+import RfiEmailModal from "../../components/RfiEmailModal";
 
 /**
  * "Reminders" — from reminders.js's GET /api/reminders:
  *  - RFI Reminder: every submission with RFIs still awaiting a reply, its
  *    pending RFI numbers shown as chips colored by how long they've waited.
- *  - Pending Fab Submission: FAB / FIELD USE / REVISION submissions that still
- *    aren't completed (on hold included), with the linked OFA's BFA received
- *    date and the hold reason.
- * Both lists show planned dates of today or later; "Show previous" switches to
- * yesterday and before. The navbar alarm icon (NotificationBell) links here. Scoped server-side to
+ *  - Pending Fab Submission: OFAs / Reapprovals with a BFA received date that no FAB /
+ *    FIELD USE / REVISION submission is linked to yet, longest waiting first.
+ * The RFI Reminder list shows planned dates of today or later; "Show previous"
+ * switches it to yesterday and before. The navbar alarm icon (NotificationBell) links here. Scoped server-side to
  * submissions the user is the Team or Created By on, or can view through their
  * Allowed Teams or a "view each other's records" management user.
  */
@@ -43,7 +44,9 @@ function dueLabel(days) {
   return `${plural(-days, "day")} overdue`;
 }
 
-const projectHref =(project, hash = "") => `/projects/${encodeURIComponent(project)}${hash}`;
+/** A project page link; `query` (e.g. { co: id } — the project page opens that change order) goes before the hash. */
+const projectHref = (project, hash = "", query = null) =>
+  `/projects/${encodeURIComponent(project)}${query ? `?${new URLSearchParams(query)}` : ""}${hash}`;
 
 function RfiChip({ rfi, project, threshold }) {
   const label = rfi.rfi_number ? `#${rfi.rfi_number}` : rfi.title;
@@ -56,7 +59,7 @@ function RfiChip({ rfi, project, threshold }) {
     .filter(Boolean)
     .join("\n");
   return (
-    <a href={projectHref(project, "#rfi-section")} className={`rmd-rfi-chip rmd-tone-${ageTone(rfi.days_pending, threshold)}`} title={tip}>
+    <a href={projectHref(project, "#rfi-section", { rfi: rfi.id })} className={`rmd-rfi-chip rmd-tone-${ageTone(rfi.days_pending, threshold)}`} title={tip}>
       {rfi.status === "Overdue" && <i className="bi bi-exclamation-circle-fill" />}
       <span className="rmd-rfi-chip-num">{label}</span>
       <span className="rmd-rfi-chip-days">{rfi.days_pending}d</span>
@@ -84,10 +87,10 @@ function RfiTable({ rows, threshold }) {
                 <a href={projectHref(row.project)} className="rmd-project">{row.project}</a>
               </td>
               <td>
-                <a href={`/records/${row.record_id}`} className="rmd-sub">
+                <span className="rmd-sub-name">
                   {row.submission_name}
                   {row.submission_type && <span className="rmd-sub-type">{row.submission_type}</span>}
-                </a>
+                </span>
               </td>
               <td className="rmd-nowrap">
                 <div>{fmtDate(row.planned_date)}</div>
@@ -111,17 +114,15 @@ function RfiTable({ rows, threshold }) {
   );
 }
 
-function FabTable({ rows }) {
+function FabTable({ rows, threshold }) {
   return (
     <div className="rmd-table-wrap">
       <table className="rmd-table">
         <thead>
           <tr>
             <th>Project Name</th>
-            <th>Submission Name</th>
-            <th className="text-center">Ten. Date</th>
+            <th>Approval Submission</th>
             <th>BFA Received Date</th>
-            <th>Hold Reason for FAB</th>
           </tr>
         </thead>
         <tbody>
@@ -131,37 +132,14 @@ function FabTable({ rows }) {
                 <a href={projectHref(row.project)} className="rmd-project">{row.project}</a>
               </td>
               <td>
-                <a href={`/records/${row.record_id}`} className="rmd-sub">
+                <span className="rmd-sub-name">
                   {row.submission_name}
                   {row.submission_type && <span className="rmd-sub-type">{row.submission_type}</span>}
-                </a>
-                <div className="rmd-sub-meta">
-                  Planned {fmtDate(row.planned_date)}{" "}
-                  <span className={`rmd-age rmd-tone-${row.days_overdue >= 15 ? "late" : row.days_overdue >= 0 ? "warn" : "ok"}`}>{dueLabel(-row.days_overdue)}</span>
-                </div>
+                </span>
               </td>
-              <td className="text-center"><TentativeCell tentative={row.tentative_date} /></td>
               <td className="rmd-nowrap">
-                {row.ofas.length ? (
-                  row.ofas.map((ofa) => (
-                    <div key={ofa.id} title={`OFA: ${ofa.submission_name}`}>
-                      {ofa.bfa_received_date ? fmtDate(ofa.bfa_received_date) : <span className="rmd-muted">Not received</span>}
-                      {row.ofas.length > 1 && <span className="rmd-sub-type">{ofa.submission_name}</span>}
-                    </div>
-                  ))
-                ) : (
-                  <span className="rmd-muted">{row.no_ofa_reason ? `No OFA — ${row.no_ofa_reason}` : "No linked OFA"}</span>
-                )}
-              </td>
-              <td>
-                {row.on_hold ? (
-                  <>
-                    <span className="rmd-hold-badge">On hold</span>
-                    <div className="rmd-hold-text">{row.hold_reason || <span className="rmd-muted">No reason given</span>}</div>
-                  </>
-                ) : (
-                  <span className="rmd-muted">—</span>
-                )}
+                <div>{fmtDate(row.bfa_received_date)}</div>
+                <span className={`rmd-age rmd-tone-${ageTone(row.days_since_bfa, threshold)}`}>waiting {plural(row.days_since_bfa, "working day")}</span>
               </td>
             </tr>
           ))}
@@ -192,7 +170,7 @@ function ApprovalTable({ rows, threshold }) {
                   <a href={projectHref(row.project)} className="rmd-project">{row.project}</a>
                 </td>
                 <td>
-                  <a href={projectHref(row.project, "#rfi-section")} className="rmd-sub" title={row.title}>
+                  <a href={projectHref(row.project, "#rfi-section", { rfi: row.id })} className="rmd-sub" title={row.title}>
                     {row.scope === "Internal" && <span className="rfi-scope-pill-internal">Internal</span>}
                     {row.type}
                     {row.rfi_number && ` #${row.rfi_number}`} — {row.title}
@@ -213,6 +191,54 @@ function ApprovalTable({ rows, threshold }) {
               </tr>
             );
           })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** RFI emails staff asked to send to the client. `onReview` (admins; not reviewers) opens one to edit, approve or reject. */
+function EmailApprovalTable({ rows, threshold, onReview }) {
+  return (
+    <div className="rmd-table-wrap">
+      <table className="rmd-table">
+        <thead>
+          <tr>
+            <th>Project Name</th>
+            <th>RFI</th>
+            <th>To</th>
+            <th>Requested By</th>
+            <th>Requested</th>
+            {onReview && <th />}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.key}>
+              <td>
+                <a href={projectHref(row.project)} className="rmd-project">{row.project}</a>
+              </td>
+              <td>
+                <a href={projectHref(row.project, "#rfi-section", { rfi: row.id })} className="rmd-sub" title={row.title}>
+                  {row.type}
+                  {row.rfi_number && ` #${row.rfi_number}`} — {row.title}
+                </a>
+              </td>
+              <td>{row.to || <span className="rmd-muted">Not entered</span>}</td>
+              <td>{row.requested_by}</td>
+              <td className="rmd-nowrap">
+                <div>{fmtDate(row.requested_at)}</div>
+                <span className={`rmd-age rmd-tone-${ageTone(row.days_pending, threshold)}`}>waiting {plural(row.days_pending, "day")}</span>
+              </td>
+              {onReview && (
+                <td className="text-end">
+                  <button type="button" className="btn btn-sm btn-success" onClick={() => onReview(row.id)}>
+                    <i className="bi bi-envelope-exclamation" /> Review
+                  </button>
+                </td>
+              )}
+            </tr>
+          ))}
         </tbody>
       </table>
     </div>
@@ -252,7 +278,7 @@ function CoApprovalTable({ rows, threshold }) {
                 <a href={projectHref(row.project)} className="rmd-project">{row.project}</a>
               </td>
               <td>
-                <a href={projectHref(row.project, "#change-order-section")} className="rmd-sub" title={row.change_type || undefined}>
+                <a href={projectHref(row.project, "#change-order-section", { co: row.id })} className="rmd-sub" title={row.change_type || undefined}>
                   CO #{row.co_number}
                   {row.change_type && ` — ${row.change_type}`}
                 </a>
@@ -274,30 +300,111 @@ function CoApprovalTable({ rows, threshold }) {
   );
 }
 
-/** Planned date already behind us (yesterday or before)? Rows carry a different day count per list.
- * RFI Approval / CO Client Approval rows have neither count, so they're never "previous". */
-const isPrevious = (row) => (row.days_overdue ?? -row.days_until_due) > 0;
+/** "2026-12-23T10:15:00Z" → "23 Dec 2026" */
+const fmtWhen = (iso) => (iso ? fmtDate(new Date(iso).toISOString()) : "");
+
+const CO_DECISION_LABEL = {
+  Rejected: { label: "Rejected", icon: "bi-x-circle", cls: "rmd-co-rejected" },
+  Revise: { label: "Revise & Resubmit", icon: "bi-arrow-repeat", cls: "rmd-co-revise" },
+};
+
+/** CO Client Response: COs the client rejected or asked to revise (their latest answer). */
+function CoResponseTable({ rows, threshold }) {
+  return (
+    <div className="rmd-table-wrap">
+      <table className="rmd-table">
+        <thead>
+          <tr>
+            <th>Project Name</th>
+            <th>Change Order</th>
+            <th>Client Response</th>
+            <th>Comment</th>
+            <th>Responded</th>
+            <th>Revised Since</th>
+            <th>Team</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => {
+            const d = CO_DECISION_LABEL[row.decision] || { label: row.decision, icon: "bi-chat-left-text", cls: "" };
+            return (
+              <tr key={row.key}>
+                <td>
+                  <a href={projectHref(row.project)} className="rmd-project">{row.project}</a>
+                </td>
+                <td>
+                  <a href={projectHref(row.project, "#change-order-section", { co: row.id })} className="rmd-sub" title={row.change_type || undefined}>
+                    CO #{row.co_number}
+                    {row.change_type && ` — ${row.change_type}`}
+                  </a>
+                  {fmtMoney(row.total, row.currency) && <div className="rmd-sub-meta">{fmtMoney(row.total, row.currency)}</div>}
+                </td>
+                <td className="rmd-nowrap">
+                  <span className={`rmd-co-decision ${d.cls}`}>
+                    <i className={`bi ${d.icon}`} /> {d.label}
+                  </span>
+                </td>
+                <td className="rmd-co-comment">{row.comment || <span className="rmd-muted">—</span>}</td>
+                <td className="rmd-nowrap">
+                  <div>{row.responded_by || <span className="rmd-muted">—</span>}</div>
+                  {row.responded_at && <div className="rmd-sub-meta">{fmtWhen(row.responded_at)}</div>}
+                  <span className={`rmd-age rmd-tone-${ageTone(row.days_pending, threshold)}`}>waiting {plural(row.days_pending, "day")}</span>
+                </td>
+                <td className="rmd-nowrap">
+                  {row.revised_at ? (
+                    <>
+                      <div><i className="bi bi-pencil-square" /> {row.revised_by || "Updated"}</div>
+                      <div className="rmd-sub-meta">{fmtWhen(row.revised_at)} · awaiting client</div>
+                    </>
+                  ) : (
+                    <span className="rmd-muted">Not yet</span>
+                  )}
+                </td>
+                <td>{row.team || <span className="rmd-muted">—</span>}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** RFI Reminder row whose planned date is already behind us (yesterday or before)?
+ * Pending Fab / RFI Approval / CO Client Approval rows have no planned date, so they're never "previous". */
+const isPrevious = (row) => row.days_until_due < 0;
 
 export default function RemindersPage() {
   const { data, isLoading, isFetching, refetch } = useReminders();
   const { user } = useAuth();
   const isTeamLead = user?.role === "team_lead";
-  const isAdmin = user?.role === "admin";
+  const isAdmin = isAdminView(user);
   const threshold = data?.threshold_days ?? 5;
   const rfiWindow = data?.rfi_window_days ?? 4;
   const rfiRows = data?.rfi || [];
   const fabRows = data?.fab || [];
   const approvalRows = data?.approval || []; // admins only (reminders.js)
+  const emailApprovalRows = data?.email_approval || []; // admins only (reminders.js)
   const coApprovalRows = data?.co_approval || []; // admins only (reminders.js)
+  const coResponseRows = data?.co_response || []; // rejected / revise & resubmit by the client (reminders.js)
 
-  const [section, setSection] = useState("rfi"); // rfi | fab | approval | co_approval
+  const [section, setSection] = useState("rfi"); // rfi | fab | approval | email_approval | co_approval | co_response
+  const [emailRfiId, setEmailRfiId] = useState(null); // RFI whose email is being reviewed, or null
   const [search, setSearch] = useState("");
   const [project, setProject] = useState("");
   const [showPrevious, setShowPrevious] = useState(false);
 
+  // The "email awaiting approval" notification links here as ?list=email_approval.
+  useEffect(() => {
+    if (isAdmin && new URLSearchParams(window.location.search).get("list") === "email_approval") setSection("email_approval");
+  }, [isAdmin]);
+
   const isApproval = section === "approval";
+  const isEmailApproval = section === "email_approval";
   const isCoApproval = section === "co_approval";
-  const sectionRows = section === "fab" ? fabRows : isApproval ? approvalRows : isCoApproval ? coApprovalRows : rfiRows;
+  const isCoResponse = section === "co_response";
+  const sectionRows =
+    section === "fab" ? fabRows : isApproval ? approvalRows : isEmailApproval ? emailApprovalRows : isCoApproval ? coApprovalRows : isCoResponse ? coResponseRows : rfiRows;
   const previousCount = sectionRows.filter(isPrevious).length;
   const allRows = useMemo(() => sectionRows.filter((r) => isPrevious(r) === showPrevious), [sectionRows, showPrevious]);
   const projects = useMemo(() => [...new Set(allRows.map((r) => r.project))].sort(), [allRows]);
@@ -310,11 +417,15 @@ export default function RemindersPage() {
     if (!q) return true;
     const text = isApproval
       ? `${r.project} ${r.type} #${r.rfi_number} ${r.title} ${r.created_by}`
+      : isEmailApproval
+      ? `${r.project} ${r.type} #${r.rfi_number} ${r.title} ${r.to} ${r.requested_by}`
       : isCoApproval
       ? `${r.project} CO #${r.co_number} ${r.change_type} ${r.team} ${r.created_by}`
+      : isCoResponse
+      ? `${r.project} CO #${r.co_number} ${r.change_type} ${r.team} ${r.comment} ${r.responded_by} ${r.decision === "Revise" ? "revise resubmit" : r.decision}`
       : `${r.project} ${r.submission_name} ${
           section === "fab"
-            ? `${r.submission_type} ${r.hold_reason} ${r.ofas.map((o) => o.submission_name).join(" ")}`
+            ? r.submission_type
             : r.rfis.map((rfi) => `#${rfi.rfi_number} ${rfi.title}`).join(" ")
         }`;
     return text.toLowerCase().includes(q);
@@ -353,9 +464,11 @@ export default function RemindersPage() {
                 ...(isAdmin
                   ? [
                       ["approval", "RFI Approval", approvalRows],
+                      ["email_approval", "RFI Email Approval", emailApprovalRows],
                       ["co_approval", "CO Client Approval", coApprovalRows],
                     ]
                   : []),
+                ["co_response", "CO Rejected / Resubmit", coResponseRows],
               ].map(([key, label, list]) => (
                 <button
                   key={key}
@@ -369,7 +482,7 @@ export default function RemindersPage() {
                 </button>
               ))}
             </div>
-            {!isApproval && !isCoApproval && (
+            {section === "rfi" && (
               <button
                 className={`btn btn-sm ${showPrevious ? "btn-secondary" : "btn-outline-secondary"}`}
                 onClick={togglePrevious}
@@ -395,16 +508,27 @@ export default function RemindersPage() {
                 Every RFI still <b>awaiting admin approval</b>, across all projects, longest waiting first — <span className="rmd-key rmd-tone-warn">amber</span> over {threshold} days,{" "}
                 <span className="rmd-key rmd-tone-late">red</span> 15+ days. Click an RFI to open it in the project and approve it.
               </span>
+            ) : isEmailApproval ? (
+              <span>
+                RFI emails to a client <b>waiting for an admin to approve them</b>, longest waiting first. Click <b>Review</b> to check and edit the email, then approve it to send it.
+              </span>
             ) : isCoApproval ? (
               <span>
                 Every Change Order <b>not yet approved by the client</b> (voided and auto-created ones left out), across all projects, longest waiting since its CO date first —{" "}
                 <span className="rmd-key rmd-tone-warn">amber</span> over {threshold} days, <span className="rmd-key rmd-tone-late">red</span> 15+ days.
                 Click a CO to open it in the project.
               </span>
+            ) : isCoResponse ? (
+              <span>
+                Change Orders the client <b>rejected</b> or asked to <b>revise and resubmit</b> (their latest response), longest waiting since the response first —{" "}
+                <span className="rmd-key rmd-tone-warn">amber</span> over {threshold} days, <span className="rmd-key rmd-tone-late">red</span> 15+ days.
+                A CO leaves this list once the client answers it again. Click a CO to open it in the project.
+              </span>
             ) : section === "fab" ? (
               <span>
-                <b>FAB</b>, <b>Field Use</b> and <b>Revision</b> submissions planned for <b>{showPrevious ? "yesterday or earlier" : "today or later"}</b> that
-                still aren&apos;t marked complete, including ones on hold. The BFA date comes from the OFA each submission is linked to.
+                <b>OFA</b> and <b>Reapproval</b> submissions whose <b>BFA has been received</b> but that no <b>FAB</b>, <b>Field Use</b> or <b>Revision</b> submission is linked to yet,
+                longest waiting first — <span className="rmd-key rmd-tone-warn">amber</span> over {threshold} days, <span className="rmd-key rmd-tone-late">red</span> 15+ days.
+                A reminder clears as soon as a FAB submission is linked to it.
               </span>
             ) : (
               <span>
@@ -431,8 +555,12 @@ export default function RemindersPage() {
                       ? "Search project, submission or hold reason"
                       : isApproval
                         ? "Search project, RFI #, title or creator"
+                        : isEmailApproval
+                        ? "Search project, RFI #, title or requester"
                         : isCoApproval
                         ? "Search project, CO #, change, team or creator"
+                        : isCoResponse
+                        ? "Search project, CO #, comment or client"
                         : "Search project, submission or RFI #"
                   }
                   value={search}
@@ -468,10 +596,14 @@ export default function RemindersPage() {
                   ? "Nothing from yesterday or earlier is left in this list."
                   : isApproval
                     ? "No RFI is awaiting admin approval."
+                    : isEmailApproval
+                    ? "No RFI email is waiting for approval."
                     : isCoApproval
                     ? "Every Change Order has been approved by the client."
+                    : isCoResponse
+                    ? "No Change Order is waiting on a rejection or revision request from the client."
                     : section === "fab"
-                    ? "No FAB, Field Use or Revision submission planned for today or later is pending."
+                    ? "Every OFA and Reapproval with a BFA received date has a FAB submission linked to it."
                     : `No submission due today or in the next ${rfiWindow} working days has an RFI waiting for a reply.`}
               </div>
             </div>
@@ -483,10 +615,14 @@ export default function RemindersPage() {
           </div>
         ) : isApproval ? (
           <ApprovalTable rows={rows} threshold={threshold} />
+        ) : isEmailApproval ? (
+          <EmailApprovalTable rows={rows} threshold={threshold} onReview={user?.role === "admin" ? setEmailRfiId : undefined} />
         ) : isCoApproval ? (
           <CoApprovalTable rows={rows} threshold={threshold} />
+        ) : isCoResponse ? (
+          <CoResponseTable rows={rows} threshold={threshold} />
         ) : section === "fab" ? (
-          <FabTable rows={rows} />
+          <FabTable rows={rows} threshold={threshold} />
         ) : (
           <RfiTable rows={rows} threshold={threshold} />
         )}
@@ -495,6 +631,7 @@ export default function RemindersPage() {
           <div className="rmd-foot">Showing {rows.length} of {allRows.length}</div>
         )}
       </div>
+      <RfiEmailModal rfiId={emailRfiId} onClose={() => setEmailRfiId(null)} />
     </AppLayout>
   );
 }

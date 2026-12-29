@@ -11,13 +11,17 @@ import SearchableDropdown from "./SearchableDropdown";
  * mode, `presetClient` pre-fills the client field — used by each client
  * card's own "+ Add project" shortcut so adding one doesn't require
  * re-picking the client from the full list. Job Number and Client Project
- * Manager are optional — they fill the Weekly Status report's header.
+ * Manager are optional — they fill the Weekly Status report's header. The
+ * PM's email (optional) is who RFI emails to the client are addressed to. PO
+ * Number (the client's purchase order) is optional too.
  */
 export default function ProjectModal({ open, onClose, onSubmit, submitting, initial, presetClient, clients }) {
   const [name, setName] = useState("");
   const [client, setClient] = useState("");
   const [jobNumber, setJobNumber] = useState("");
   const [clientPm, setClientPm] = useState("");
+  const [clientPmEmail, setClientPmEmail] = useState("");
+  const [poNumber, setPoNumber] = useState("");
   const isEdit = !!initial;
 
   useEffect(() => {
@@ -26,6 +30,8 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
       setClient(initial?.client || presetClient || "");
       setJobNumber(initial?.job_number || "");
       setClientPm(initial?.client_project_manager || "");
+      setClientPmEmail(initial?.client_project_manager_email || "");
+      setPoNumber(initial?.po_number || "");
     }
   }, [open, initial, presetClient]);
 
@@ -34,7 +40,7 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
   function handleSubmit(e) {
     e.preventDefault();
     if (!name.trim() || !client.trim()) return;
-    onSubmit({ name: name.trim(), client: client.trim(), job_number: jobNumber.trim(), client_project_manager: clientPm.trim() });
+    onSubmit({ name: name.trim(), client: client.trim(), job_number: jobNumber.trim(), client_project_manager: clientPm.trim(), client_project_manager_email: clientPmEmail.trim(), po_number: poNumber.trim() });
   }
 
   return (
@@ -89,6 +95,14 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
               <div className="col-sm-6">
                 <label className="form-label small fw-bold">Client Project Manager</label>
                 <input className="form-control" placeholder="e.g. John Smith" value={clientPm} onChange={(e) => setClientPm(e.target.value)} />
+              </div>
+              <div className="col-sm-6">
+                <label className="form-label small fw-bold">Client Project Manager Email</label>
+                <input type="email" className="form-control" placeholder="e.g. john@client.com" value={clientPmEmail} onChange={(e) => setClientPmEmail(e.target.value)} />
+              </div>
+              <div className="col-sm-6">
+                <label className="form-label small fw-bold">PO Number</label>
+                <input className="form-control" placeholder="e.g. PO-12345" value={poNumber} onChange={(e) => setPoNumber(e.target.value)} />
               </div>
             </div>
           </div>

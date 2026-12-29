@@ -5,15 +5,17 @@ import AppLayout from "../../components/AppLayout";
 import PageHero from "../../components/PageHero";
 import { api } from "../../lib/api";
 
-const ACTION_CLASS = { ADD: "action-add", UPDATE: "action-update", COMPLETED: "action-completed", DELETE: "action-delete" };
-const ACTION_ICON = { ADD: "bi-plus-lg", UPDATE: "bi-pencil-fill", COMPLETED: "bi-check-circle-fill", DELETE: "bi-trash-fill" };
+const ACTION_CLASS = { ADD: "action-add", UPDATE: "action-update", COMPLETED: "action-completed", "RFI RESPONSE": "action-completed", "NEW SUGGESTION": "action-add", DELETE: "action-delete" };
+const ACTION_ICON = { ADD: "bi-plus-lg", UPDATE: "bi-pencil-fill", COMPLETED: "bi-check-circle-fill", "RFI RESPONSE": "bi-reply-fill", "NEW SUGGESTION": "bi-lightbulb-fill", DELETE: "bi-trash-fill" };
 
 // Identity fields pulled out of `fields` into the compact "ID · PROJECT / SUBMISSION · CLIENT · TEAM" bar —
 // whatever's actually present in a given notification (ADD carries all of these, UPDATE/DELETE far fewer).
 const IDENTITY_FIELDS = [
   { key: "record_id", label: "ID", format: (v) => `#${v}` },
+  { key: "number", label: "SUGGESTION", format: (v) => `#${v}` },
   { key: "project", label: "PROJECT", sep: "·" },
   { key: "submission", label: "SUBMISSION", sep: "/" },
+  { key: "rfi", label: "RFI", sep: "/" },
   { key: "client", label: "CLIENT", sep: "·" },
   { key: "team", label: "TEAM", sep: "·" },
 ];
@@ -116,6 +118,8 @@ export default function NotificationsPage() {
             <option value="UPDATE">UPDATE</option>
             <option value="COMPLETED">COMPLETED</option>
             <option value="DELETE">DELETE</option>
+            <option value="RFI RESPONSE">RFI RESPONSE (client)</option>
+            <option value="NEW SUGGESTION">NEW SUGGESTION (client)</option>
           </select>
         </div>
         <div>
@@ -170,7 +174,7 @@ export default function NotificationsPage() {
                 </div>
               )}
 
-              {e.action === "ADD" && detailEntries.length > 0 && (
+              {["ADD", "RFI RESPONSE", "RFI EMAIL APPROVAL", "NEW SUGGESTION"].includes(e.action) && detailEntries.length > 0 && (
                 <div className="notif-tiles">
                   {detailEntries.map(([k, v]) => (
                     <div key={k} className="notif-tile">
@@ -197,11 +201,21 @@ export default function NotificationsPage() {
               {e.action === "DELETE" && (
                 <div className="alert alert-danger py-1 px-2 mb-0 small">{e.fields.detail || e.detail}</div>
               )}
-              {!["ADD", "UPDATE", "COMPLETED", "DELETE"].includes(e.action) && (
+              {!["ADD", "UPDATE", "COMPLETED", "DELETE", "RFI RESPONSE", "RFI EMAIL APPROVAL", "NEW SUGGESTION"].includes(e.action) && (
                 <div className="alert alert-secondary py-1 px-2 mb-0 small"><i className="bi bi-robot" /> {e.detail}</div>
               )}
 
               <div className="notif-card-footer">
+                {e.action === "RFI EMAIL APPROVAL" && (
+                  <a className="btn btn-sm btn-outline-primary me-2" href="/reminders?list=email_approval">
+                    <i className="bi bi-box-arrow-up-right" /> Review emails
+                  </a>
+                )}
+                {e.action === "NEW SUGGESTION" && (
+                  <a className="btn btn-sm btn-outline-primary me-2" href="/suggestions">
+                    <i className="bi bi-box-arrow-up-right" /> Open Suggestions
+                  </a>
+                )}
                 {e.seen ? (
                   <span className="notif-seen-label"><i className="bi bi-check-lg" /> Seen</span>
                 ) : (

@@ -1,4 +1,5 @@
 "use client";
+import { SkeletonBlock } from "./Skeleton";
 import { useAuth } from "../lib/AuthContext";
 import { useRecordQuery } from "../hooks/useRecords";
 import PageHero from "./PageHero";
@@ -14,11 +15,7 @@ export default function SubmissionDetail({ id }) {
   const record = data?.record;
 
   if (isLoading) {
-    return (
-      <div className="d-flex justify-content-center py-5">
-        <div className="spinner-border text-secondary" role="status" />
-      </div>
-    );
+    return <SkeletonBlock label="Loading submission" />;
   }
 
   if (isError || !record) {

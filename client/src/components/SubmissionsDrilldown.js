@@ -19,11 +19,13 @@ import SearchableDropdown from "./SearchableDropdown";
 import OfaLinkPicker from "./OfaLinkPicker";
 import { TentativeDateField, TentativeCell, rowClass } from "./TentativeDate";
 import SwitchToggle from "./SwitchToggle";
+import TeamHolidayWarning from "./TeamHolidayWarning";
 import Modal from "./Modal";
 import { useDeleteRecord, useToggleField, useQaqcToggle, useUpdateRecord, useDashboardConfig } from "../hooks/useRecords";
 import { useChangeOrders } from "../hooks/useChangeOrders";
 import { useToast } from "../lib/ToastContext";
 import { requiresBfa } from "../lib/bfa";
+import { linkNeedsBfa, linkRequired } from "../lib/projectLifecycle";
 
 const SUBMISSION_TYPES = ["OFA", "FAB", "REAPPROVAL", "REVISION", "FOR REVIEW", "FIELD USE"];
 const EMPTY_FORM = { project: "", submission_name: "", client: "", team: "", submission_type: "", sub_date: "", due_date: "", tentative_date: false, remarks: "", status_override: "", percentage: 0, bfa_received_date: "", linked_ofa_ids: [] };
@@ -38,6 +40,9 @@ export default function SubmissionsDrilldown({ by, name }) {
   // Billable are just fields on the record, so they ride the same
   // canUpdateRecords-backed `canEdit` as the row's own Edit button. Invoice
   // Released keeps its own dedicated Settings list (canEditInvoiceReleased).
+  // A client login gets this page view only, without the weekly status, earnings and
+  // hours cards (Billing Progress shows percentages only — the server sends no amounts).
+  const isClient = user.role === "client";
   const canDelete = !!user.can_delete_records;
   const canEdit = !!user.can_update_records;
   const canDeleteChangeOrders = !!user.can_delete_change_orders;
@@ -107,7 +112,7 @@ export default function SubmissionsDrilldown({ by, name }) {
   function handleWeeklyStatus(format) {
     const jobNumber = projectData?.job_number || "";
     const clientPm = projectData?.client_project_manager || "";
-    if (!jobNumber || !clientPm) {
+    if (!isClient && (!jobNumber || !clientPm)) {
       setReportPrompt({ format, job_number: jobNumber, client_project_manager: clientPm });
       return;
     }
@@ -199,7 +204,16 @@ export default function SubmissionsDrilldown({ by, name }) {
   const editStatusOptions = (() => {
     if (!editing) return [];
     const upper = (editing.status || "").toUpperCase();
-    if (upper.startsWith("COMPLETED")) return [{ value: "COMPLETED", label: "COMPLETED (locked)" }];
+    if (upper.startsWith("COMPLETED")) {
+      // Only an admin may reopen a live completed record (server enforces it too).
+      // An archived-only entry has no live Record to reopen.
+      return user.role === "admin" && !editing.archived
+        ? [
+            { value: "COMPLETED", label: "COMPLETED" },
+            { value: "", label: "Reopen (Auto — recompute from due date)" },
+          ]
+        : [{ value: "COMPLETED", label: "COMPLETED (locked)" }];
+    }
     if (upper === "ON HOLD") {
       return [
         { value: "ON HOLD", label: "ON HOLD" },
@@ -346,7 +360,7 @@ export default function SubmissionsDrilldown({ by, name }) {
       <PageHero
         theme={heroTheme}
         icon={by === "project" ? "bi-folder-fill" : "bi-building"}
-        title={`${by === "project" ? "Project" : "Client"}: ${name}`}
+        title={by === "project" ? <><span className="d-none d-xl-inline">Project: </span>{name}</> : `Client: ${name}`}
         meta={`${stats.total} submissions`}
         right={
           by === "project" && (
@@ -363,8 +377,8 @@ export default function SubmissionsDrilldown({ by, name }) {
                 canEdit={["admin", "management"].includes(user.role)}
                 onChanged={refetchProject}
               />
-              <BillingProgressCard progress={projectData?.billing_progress} />
-              <div className="hero-stat-card weekly-status-card">
+              {!isClient && <BillingProgressCard progress={projectData?.billing_progress} />}
+              {!isClient && <div className="hero-stat-card weekly-status-card">
                 <div className="hero-stat-card-label">
                   <span className="hero-stat-icon hero-stat-icon-teal"><i className="bi bi-file-earmark-spreadsheet" /></span>
                   Weekly Status
@@ -392,21 +406,22 @@ export default function SubmissionsDrilldown({ by, name }) {
                     </Fragment>
                   ))}
                 </div>
-              </div>
-              <ProjectHeroExtras
+              </div>}
+              {!isClient && <ProjectHeroExtras
                 projectName={name}
                 canEdit={canEdit}
                 quotedHours={projectData?.quoted_hours || 0}
                 onQuotedHoursChanged={refetchProject}
                 changeOrders={heroChangeOrders}
-              />
+              />}
             </>
           )
         }
       />
 
-      {by === "project" && allRecords.length > 0 && (
+      {by === "project" && data && (
         <SubmissionOverview
+          projectName={name}
           records={allRecords}
           canEdit={canEdit}
           canDelete={canDelete}
@@ -612,7 +627,7 @@ export default function SubmissionsDrilldown({ by, name }) {
 
       <Modal open={!!editing} onClose={() => setEditing(null)} title={`Edit Record #${editing?.id ?? ""}`} maxWidth={820}>
         {editing && (
-          <form onSubmit={submitEditRequest} className="row g-2">
+          <form onSubmit={submitEditRequest} className="row g-2 record-form">
             <div className="col-md-3">
               <label className="form-label small mb-1">Project <span className="text-danger">*</span></label>
               <SearchableDropdown
@@ -653,13 +668,13 @@ export default function SubmissionsDrilldown({ by, name }) {
             </div>
             <div className="col-md-3">
               <label className="form-label small mb-1">Submission Date</label>
-              <input type="date" className="form-control" value={editForm.sub_date} onChange={(e) => setEditForm((f) => ({ ...f, sub_date: e.target.value, due_date: e.target.value }))} />
+              <input type="date" className="form-control" value={editForm.sub_date} disabled={editForm.tentative_date} onChange={(e) => setEditForm((f) => ({ ...f, sub_date: e.target.value, due_date: e.target.value }))} />
             </div>
             <div className="col-md-3">
               <label className="form-label small mb-1">Due Date</label>
-              <input type="date" className="form-control" value={editForm.due_date} onChange={(e) => setEditForm((f) => ({ ...f, due_date: e.target.value }))} />
+              <input type="date" className="form-control" value={editForm.due_date} disabled={editForm.tentative_date} onChange={(e) => setEditForm((f) => ({ ...f, due_date: e.target.value }))} />
             </div>
-            <TentativeDateField className="col-md-3" checked={editForm.tentative_date} onChange={(v) => setEditForm((f) => ({ ...f, tentative_date: v }))} />
+            <TentativeDateField className="col-md-3" checked={editForm.tentative_date} onChange={(v) => setEditForm((f) => ({ ...f, tentative_date: v, ...(v ? { sub_date: "", due_date: "" } : {}) }))} />
             <div className="col-md-3">
               <label className="form-label small mb-1">Status</label>
               <select className="form-select" value={editForm.status_override} onChange={(e) => setEditForm((f) => ({ ...f, status_override: e.target.value }))}>
@@ -709,12 +724,18 @@ export default function SubmissionsDrilldown({ by, name }) {
             {editForm.submission_type && editForm.submission_type !== "OFA" && (
               <div className="col-12">
                 <OfaLinkPicker
+                  required={linkRequired(editForm, editing)}
+                  needsBfa={linkNeedsBfa(editForm)}
                   project={editForm.project}
                   excludeId={editing.id}
                   value={editForm.linked_ofa_ids}
                   onChange={(ids) => setEditForm((f) => ({ ...f, linked_ofa_ids: ids }))}
                 />
               </div>
+            )}
+            {/* A completed submission is already done, so leave on its dates no longer matters. */}
+            {!editing.archived && editForm.status_override !== "COMPLETED" && (
+              <TeamHolidayWarning team={editForm.team} teams={[editing.team, ...(config?.selectableTeams || [])]} subDate={editForm.sub_date} dueDate={editForm.due_date} />
             )}
             <div className="col-12 d-flex justify-content-end gap-2 mt-2">
               <button type="button" className="btn btn-secondary" onClick={() => setEditing(null)}>Cancel</button>

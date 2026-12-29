@@ -11,21 +11,21 @@ import {
   useUpdateChangeOrder,
   useDeleteChangeOrder,
   useSetChangeOrderApproval,
+  useRespondChangeOrder,
 } from "../hooks/useChangeOrders";
 import {
   useRfis,
   useCreateRfi,
   useUpdateRfi,
   useDeleteRfi,
-  useSetRfiResponseReceived,
-  useSetRfiQuestionResponseReceived,
   useApproveRfi,
-  useAnswerRfiQuestion,
 } from "../hooks/useRfis";
 import { useProjectActivity } from "../hooks/useActivityLog";
+import useHolidayFlags, { holidayNotice } from "../hooks/useHolidayFlags";
 import {
   computeProjectLifecycle,
   buildCombinedActivity,
+  buildClientActivity,
   mostCommonValue,
   fmtDateLong,
   fmtDateTimeLong,
@@ -40,14 +40,20 @@ import StatusBadge from "./StatusBadge";
 import Modal from "./Modal";
 import CreateChangeOrderModal from "./CreateChangeOrderModal";
 import ChangeOrderCard from "./ChangeOrderCard";
+import ClientCoResponsePanel, { ClientResponseHistory } from "./ClientCoResponsePanel";
+import { applicationValues, cleanApplication } from "./ChangeOrderApplicationFields";
+import { buildChangeOrderPdf } from "../lib/changeOrderPdf";
 import CreateRfiModal from "./CreateRfiModal";
-import RfiCard, { copyText, unansweredRfisEmailText } from "./RfiCard";
-import RfiDetailsModal from "./RfiDetailsModal";
+import MultiSelectDropdown from "./MultiSelectDropdown";
+import RfiCard, { copyText, isAwaitingApproval, unansweredRfisEmailText } from "./RfiCard";
+import ApproveRfiModal from "./ApproveRfiModal";
+import RfiEmailModal from "./RfiEmailModal";
 import RfiMarkupWorkspace from "./RfiMarkupWorkspace";
 import { CHANGE_ORDER_MARKUP } from "../lib/markupKinds";
 import ImageLightboxModal from "./ImageLightboxModal";
 import RecordLinks from "./RecordLinks";
 import { requiresBfa } from "../lib/bfa";
+import { isAdminView, isReviewer } from "../lib/roles";
 
 // Same threshold as the Weekly Status report's BFA Tracking section
 // (server/src/services/weeklyStatusExport.js BFA_WAIT_DAYS).
@@ -232,6 +238,23 @@ function ProjectImagePanel({ projectName, imageFilename, canEdit, onChanged }) {
 }
 
 /**
+ * Small badge under a submission's due date when that day is a holiday: the leave type, or
+ * "Team on leave" when a Zonal Holiday names this submission's team. Hover for the full notice.
+ */
+function HolidayFlag({ flag }) {
+  if (!flag) return null;
+  const { cls, text } = holidayNotice(flag.type, flag.teamOnLeave);
+  const label = flag.teamOnLeave ? "Team on leave" : flag.type;
+  const teams = flag.teams.length ? ` (${flag.teams.join(", ")})` : "";
+  const title = `${flag.type}${teams} — ${flag.name}: ${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+  return (
+    <span className={`holiday-flag holiday-flag-${cls}`} title={title}>
+      <i className={`bi ${flag.teamOnLeave ? "bi-exclamation-triangle-fill" : "bi-calendar-x-fill"}`} /> {label}: {flag.name}
+    </span>
+  );
+}
+
+/**
  * A project's "lifecycle" header + summary panels, shown at the top of its
  * project page (`records` holds every submission for that project). It's
  * built on top of lib/projectLifecycle.js's generic (Project Received / OFA
@@ -263,14 +286,24 @@ export default function SubmissionOverview({
   onProjectImageChanged,
   onEditRecord,
   onDeleteRecord,
+  // The project page passes its name, since a project with no submissions
+  // yet has no records[0] to read it from.
+  projectName: projectNameProp = "",
   // Set on a single submission's detail page — adds a "Linked Submissions"
   // side panel for that record (see RecordLinks).
   linksRecordId,
 }) {
   const toast = useToast();
   const { user } = useAuth();
-  // CO amounts (line items, PE S&S Calc Fee, Total) are shown to admins only.
-  const showCoTotal = user?.role === "admin";
+  // Client login: view only apart from answering its RFIs. The server leaves internal details
+  // (team, staff names, percentages, hours, CO finance status) out, so their fields are hidden.
+  const isClient = user?.role === "client";
+  // Submission id → the holiday its due date falls on (badge under the Due Date).
+  const holidayFlags = useHolidayFlags(isClient, !!user);
+  // CO amounts (line items, PE S&S Calc Fee, Total) are shown to admins (and reviewers) only.
+  const showCoTotal = isAdminView(user);
+  // A reviewer sees what an admin does, without the edit, email and export buttons.
+  const viewOnly = isReviewer(user);
   // Normal ("user" role) accounts are view-only for Change Orders/RFIs — they
   // can see and filter/export the lists but never create or edit one,
   // regardless of the separate can_update_records setting (which only
@@ -308,9 +341,12 @@ export default function SubmissionOverview({
   const [rfiModalOpen, setRfiModalOpen] = useState(false);
   const [editingRfi, setEditingRfi] = useState(null); // the RFI row being edited, or null (create mode)
   const [deleteTargetRfi, setDeleteTargetRfi] = useState(null);
-  const [viewingRfiId, setViewingRfiId] = useState(null); // id of the RFI shown in RfiDetailsModal, or null
-  const [markupRfiId, setMarkupRfiId] = useState(null); // id of the RFI opened in RfiMarkupWorkspace from its row, or null
-  const [rfiFilter, setRfiFilter] = useState("All"); // "All" | "Awaiting Approval" | "Pending" | "Overdue" | "Returned"
+  const [approveTargetRfi, setApproveTargetRfi] = useState(null); // the RFI being approved from its row, or null
+  const [emailRfiId, setEmailRfiId] = useState(null); // id of the RFI whose email preview is open, or null
+  const [markupRfiId, setMarkupRfiId] = useState(null); // id of the RFI opened in RfiMarkupWorkspace (clicking its row), or null
+  // Status + Internal/External, one multi-select: values are "status:<status>" / "scope:<Internal|External>".
+  // Empty = all. Within a group any ticked value matches; across groups all must match.
+  const [rfiFilter, setRfiFilter] = useState([]);
   const [rfiTypeFilter, setRfiTypeFilter] = useState(""); // "" (all) or an RFI type
   const [rfiAddresseeFilter, setRfiAddresseeFilter] = useState(""); // "" (all) or an "Addressed To" value
   const [rfiSort, setRfiSort] = useState("date_desc");
@@ -318,11 +354,10 @@ export default function SubmissionOverview({
   const [coTypeFilter, setCoTypeFilter] = useState(""); // "" (all) or a change type
   const [coSort, setCoSort] = useState("date_desc");
   const [subTypeFilter, setSubTypeFilter] = useState(""); // "" (all) or a submission_type
-  const [subCompletedFilter, setSubCompletedFilter] = useState(""); // "" (all) | "Completed" | "Not Completed"
   const [subSearch, setSubSearch] = useState(""); // free-text search over the Submission Details rows
   const [pendingAction, setPendingAction] = useState(null); // { title, message, run } — confirm before Approve/Reject/Billed/Response toggles
   const [dotPopup, setDotPopup] = useState(null); // { date, records } — the timeline dot's details popup, or null
-  const projectName = records[0]?.project || "";
+  const projectName = projectNameProp || records[0]?.project || "";
   const { data: coData, refetch: refetchCOs } = useChangeOrders(projectName);
   // Job # / client PM for the CO application PDF's header — same query key as
   // SubmissionsDrilldown's, so the project page shares that cached fetch.
@@ -338,30 +373,73 @@ export default function SubmissionOverview({
   const { data: coDashboardConfig } = useDashboardConfig({});
   const { data: rfiData, refetch: refetchRfis } = useRfis(projectName);
   const createRfi = useCreateRfi();
+  const respondCO = useRespondChangeOrder();
+  const [coResponse, setCoResponse] = useState(null); // client login: { co, decision } open in the read-only CO view, or null
   const updateRfi = useUpdateRfi();
   const deleteRfi = useDeleteRfi();
-  const setRfiResponse = useSetRfiResponseReceived();
-  const setRfiQuestionResponse = useSetRfiQuestionResponseReceived();
   const approveRfiMutation = useApproveRfi();
-  const answerRfiQuestion = useAnswerRfiQuestion();
-  const { data: deletedActivityData } = useProjectActivity(projectName);
+  const { data: deletedActivityData } = useProjectActivity(isClient ? "" : projectName); // deleted items are staff-only
 
   // Pending-RFI reminders (notifications page / browser notification) link
   // here as /projects/<name>#rfi-section — the section only exists once the
   // data has loaded, so the browser's own anchor jump misses it; do it once here.
+  // With ?rfi=<id> (the Reminders page's RFI links) that RFI is also opened — same as clicking
+  // its card (the Mark Up workspace) — and its card scrolled to and highlighted, the RFI
+  // filters cleared first so it's listed.
   const scrolledToRfis = useRef(false);
   useEffect(() => {
-    if (!rfiData || scrolledToRfis.current || window.location.hash !== "#rfi-section") return;
+    if (!rfiData || scrolledToRfis.current) return;
+    const rfiId = new URLSearchParams(window.location.search).get("rfi");
+    if (!rfiId && window.location.hash !== "#rfi-section") return;
     scrolledToRfis.current = true;
-    document.getElementById("rfi-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    const rfi = rfiId ? (rfiData.rfis || []).find((r) => r.id === rfiId) : null;
+    if (rfi) {
+      setRfiFilter([]);
+      setRfiTypeFilter("");
+      setRfiAddresseeFilter("");
+      setMarkupRfiId(rfi.id);
+    }
+    requestAnimationFrame(() => {
+      const card = rfi && document.getElementById(`rfi-card-${rfi.id}`);
+      (card || document.getElementById("rfi-section"))?.scrollIntoView({ behavior: "smooth", block: card ? "center" : "start" });
+      if (card) {
+        card.classList.add("co-card-flash");
+        setTimeout(() => card.classList.remove("co-card-flash"), 2500);
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rfiData]);
 
-  // Same for CO-approval reminders, which link as #change-order-section.
+  // Same for CO reminders, which link as #change-order-section. With ?co=<id> (the Reminders
+  // page's CO links) that CO is also opened — its edit form, read-only when this user can't
+  // edit it (a client gets their read-only view with Approve / Reject / Revise) — and its
+  // card scrolled to and highlighted. The CO filters are cleared first so the card is listed.
   const scrolledToCos = useRef(false);
   useEffect(() => {
-    if (!coData || scrolledToCos.current || window.location.hash !== "#change-order-section") return;
+    if (!coData || scrolledToCos.current) return;
+    const coId = new URLSearchParams(window.location.search).get("co");
+    if (!coId && window.location.hash !== "#change-order-section") return;
     scrolledToCos.current = true;
-    document.getElementById("change-order-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    const co = coId ? (coData.change_orders || []).find((c) => c.id === coId) : null;
+    if (co) {
+      setCoFilter("All");
+      setCoTypeFilter("");
+      if (isClient) setCoResponse({ co, decision: null });
+      else {
+        setEditingCO(co);
+        setCoModalOpen(true);
+      }
+    }
+    // After the filter reset has rendered, so the card is there to scroll to.
+    requestAnimationFrame(() => {
+      const card = co && document.getElementById(`co-card-${co.id}`);
+      (card || document.getElementById("change-order-section"))?.scrollIntoView({ behavior: "smooth", block: card ? "center" : "start" });
+      if (card) {
+        card.classList.add("co-card-flash");
+        setTimeout(() => card.classList.remove("co-card-flash"), 2500);
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coData]);
 
   const lifecycle = computeProjectLifecycle(records);
@@ -397,7 +475,15 @@ export default function SubmissionOverview({
     }));
   }
 
+  // Small screens only (see .lifecycle-track in globals.css): the narrowest the
+  // track may get before its dots would overlap (18px per dot plus the stage
+  // circles) — past that it scrolls sideways inside the card.
+  const maxDots = Math.max(ofaDots.length, fabDots.length);
+  const trackMinWidth = Math.max(330, Math.round((((maxDots + 1) * 18 + 20) * (stages.length - 1) * 100) / SPAN));
+
   const changeOrders = coData?.change_orders || [];
+  // Client login: the CO open in the read-only view, kept in step with the list (its answers refresh after sending).
+  const coResponseLive = coResponse ? changeOrders.find((c) => c.id === coResponse.co.id) || coResponse.co : null;
   // Looked up by id so points added in the workspace show up as soon as the list refetches.
   // Falls back to editingCO for a CO just created from the modal's Mark Up, until the list has it.
   const markupCo = markupCoId
@@ -531,9 +617,8 @@ export default function SubmissionOverview({
   }
 
   const rfis = rfiData?.rfis || [];
-  // Looked up by id (not stored as a snapshot) so toggling a question's
-  // response inside RfiDetailsModal reflects the refetch immediately.
-  const viewingRfi = viewingRfiId ? rfis.find((r) => r.id === viewingRfiId) || null : null;
+  // Looked up by id (not stored as a snapshot) so changes made inside the
+  // Mark Up workspace reflect the refetch immediately.
   const markupRfi = markupRfiId ? rfis.find((r) => r.id === markupRfiId) || null : null;
   const deletedEvents = deletedActivityData?.entries || [];
   const rfiTypes = [...new Set(rfis.map((r) => r.type).filter(Boolean))].sort();
@@ -567,10 +652,13 @@ export default function SubmissionOverview({
       cmp: (a, b) => String(a.type ?? "").localeCompare(String(b.type ?? "")),
     },
   };
+  const rfiStatusPicks = rfiFilter.filter((v) => v.startsWith("status:")).map((v) => v.slice(7));
+  const rfiScopePicks = rfiFilter.filter((v) => v.startsWith("scope:")).map((v) => v.slice(6));
   const filteredRfis = rfis
     .filter(
       (r) =>
-        (rfiFilter === "All" || r.status === rfiFilter) &&
+        (!rfiStatusPicks.length || rfiStatusPicks.includes(r.status)) &&
+        (!rfiScopePicks.length || rfiScopePicks.includes(r.scope || "External")) &&
         (!rfiTypeFilter || r.type === rfiTypeFilter) &&
         (!rfiAddresseeFilter || rfiAddressee(r) === rfiAddresseeFilter)
     )
@@ -579,9 +667,9 @@ export default function SubmissionOverview({
   // — pending, overdue, awaiting approval — is unanswered.
   const unansweredRfis = filteredRfis.filter((r) => r.status !== "Returned");
   const answeredRfis = filteredRfis.filter((r) => r.status === "Returned");
-  const rfiFiltersActive = rfiFilter !== "All" || !!rfiTypeFilter || !!rfiAddresseeFilter;
+  const rfiFiltersActive = rfiFilter.length > 0 || !!rfiTypeFilter || !!rfiAddresseeFilter;
   const clearRfiFilters = () => {
-    setRfiFilter("All");
+    setRfiFilter([]);
     setRfiTypeFilter("");
     setRfiAddresseeFilter("");
   };
@@ -616,11 +704,15 @@ export default function SubmissionOverview({
       if (!haystack.includes(subSearchTerm)) return false;
     }
     if (subTypeFilter && r.submission_type !== subTypeFilter) return false;
-    const completed = (r.tag || "").startsWith("completed");
-    if (subCompletedFilter === "Completed" && !completed) return false;
-    if (subCompletedFilter === "Not Completed" && completed) return false;
     return true;
   });
+  // Shown in three groups: still to come, tentative (no fixed date yet), and done.
+  const isDone = (r) => (r.tag || "").startsWith("completed");
+  const submissionGroups = [
+    { key: "upcoming", title: "Upcoming Submissions", icon: "bi-calendar-event", rows: filteredSubmissions.filter((r) => !isDone(r) && !r.tentative_date) },
+    { key: "ytd", title: "Yet To Determine (Tentative Date)", icon: "bi-hourglass-split", rows: filteredSubmissions.filter((r) => !isDone(r) && r.tentative_date) },
+    { key: "completed", title: "Completed", icon: "bi-check-circle", rows: filteredSubmissions.filter(isDone) },
+  ];
   // Change Order filter bar — same layout as the RFI one (status / type / sort).
   const isAwaitingCoApproval = (co) => co.requires_approval && co.approval !== "Approved";
   const awaitingApprovalCount = changeOrders.filter(isAwaitingCoApproval).length;
@@ -695,12 +787,16 @@ export default function SubmissionOverview({
     setRfiModalOpen(true);
   }
 
-  function openEditRfi(rfi) {
-    setEditingRfi(rfi);
-    setRfiModalOpen(true);
+  // An admin editing an RFI that still awaits approval saves and approves it in one step.
+  const approveOnSave = canApproveRfi && !!editingRfi && isAwaitingApproval(editingRfi);
+
+  function submitRfi(form) {
+    if (!approveOnSave) return saveRfi(form);
+    requestConfirm(`Save and Approve ${form.type}`, `Save your changes and approve? ${approveRfiEffect(form)}`, () => saveRfi(form, true));
   }
 
-  async function submitRfi(form) {
+  /** `thenMarkup` (Create modal's Mark Up button): once created, opens the new RFI's Mark Up workspace. */
+  async function saveRfi(form, approve = false, { thenMarkup = false } = {}) {
     const payload = {
       project: projectName,
       scope: form.scope || "External",
@@ -716,12 +812,30 @@ export default function SubmissionOverview({
     };
     try {
       const res = editingRfi
-        ? await updateRfi.mutateAsync({ id: editingRfi.id, data: payload })
+        ? await updateRfi.mutateAsync({
+            id: editingRfi.id,
+            // Lets the server refuse the save if the client answered after this form was opened.
+            data: { ...payload, loaded_updated_at: editingRfi.updated_at || "" },
+          })
         : await createRfi.mutateAsync(payload);
-      toast.success(res.message || `${form.type} ${editingRfi ? "updated" : "created"}.`);
+      if (approve) {
+        try {
+          const approval = await approveRfiMutation.mutateAsync({ id: editingRfi.id, approved: true });
+          toast.success(approval.message || "RFI saved and approved.");
+        } catch (e) {
+          toast.error(`Changes saved, but not approved: ${e instanceof ApiError ? e.message : "failed to update approval."}`);
+        }
+      } else {
+        toast.success(res.message || `${form.type} ${editingRfi ? "updated" : "created"}.`);
+      }
       setRfiModalOpen(false);
       setEditingRfi(null);
-      refetchRfis();
+      if (thenMarkup && !editingRfi && res.rfi) {
+        await refetchRfis(); // the workspace looks the RFI up in the refetched list
+        setMarkupRfiId(res.rfi.id);
+      } else {
+        refetchRfis();
+      }
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : "Failed to save RFI.");
     }
@@ -738,66 +852,25 @@ export default function SubmissionOverview({
     }
   }
 
-  // A "legacy" question id means this RFI predates per-question tracking and
-  // has no real question subdocument yet — fall back to the whole-RFI toggle
-  // (see rfis.js's toRow(), which synthesizes that placeholder question).
-  async function handleSetRfiQuestionResponse(rfi, questionId, received) {
+  /** What approving does, for the confirm step — an Internal RFI's open questions go out as a new External RFI. */
+  function approveRfiEffect(rfi) {
+    return rfi.scope === "Internal"
+      ? "This closes the Internal RFI and creates a new External RFI (next number) with only the questions that have no response."
+      : "It will then show on reminders and the weekly status report.";
+  }
+
+  /** Admin approval, confirmed in ApproveRfiModal. Resolves to the RFI that went out (for an Internal RFI, the
+   * External one just created from it; true when none was), or false when it failed. */
+  async function approveRfi(rfi) {
     try {
-      if (questionId === "legacy") {
-        await setRfiResponse.mutateAsync({ id: rfi.id, received });
-      } else {
-        await setRfiQuestionResponse.mutateAsync({ id: rfi.id, questionId, received });
-      }
+      const res = await approveRfiMutation.mutateAsync({ id: rfi.id, approved: true });
+      toast.success(res.message || "RFI approved.");
       refetchRfis();
+      return (rfi.scope === "Internal" ? res.external_rfi : res.rfi) || true;
     } catch (e) {
-      toast.error(e instanceof ApiError ? e.message : "Failed to update response status.");
+      toast.error(e instanceof ApiError ? e.message : "Failed to update approval.");
+      return false;
     }
-  }
-
-  /** Admin approval (approved=false undoes it) — confirmed first like the other RFI/CO actions. */
-  function confirmApproveRfi(rfi, approved = true) {
-    requestConfirm(
-      approved ? `Approve ${rfi.type}` : "Undo Approval",
-      approved
-        ? `Approve "${rfi.title}"? It will then show on reminders and the weekly status report.`
-        : `Move "${rfi.title}" back to awaiting approval?`,
-      async () => {
-        try {
-          const res = await approveRfiMutation.mutateAsync({ id: rfi.id, approved });
-          toast.success(res.message || (approved ? "RFI approved." : "Approval undone."));
-          refetchRfis();
-        } catch (e) {
-          toast.error(e instanceof ApiError ? e.message : "Failed to update approval.");
-        }
-      }
-    );
-  }
-
-  /** Admin answering a question from RfiDetailsModal — saves the text and marks it received. */
-  // `received` defaults to true (answering marks it received); Internal RFIs pass the
-  // question's current Open/Closed state, so saving a response doesn't close it by itself.
-  async function handleAnswerRfiQuestion(rfi, questionId, answer, received = true) {
-    try {
-      await answerRfiQuestion.mutateAsync({ id: rfi.id, questionId, answer, received });
-      toast.success("Answer saved.");
-      refetchRfis();
-    } catch (e) {
-      toast.error(e instanceof ApiError ? e.message : "Failed to save answer.");
-      throw e;
-    }
-  }
-
-  function confirmSetRfiQuestionResponse(rfi, questionId, received) {
-    const question = (rfi.questions || []).find((q) => q.id === questionId);
-    // Internal RFIs: received = Closed (closed questions move to the bottom and renumber).
-    const internal = rfi.scope === "Internal";
-    requestConfirm(
-      internal ? (received ? "Close Question" : "Reopen Question") : received ? "Mark Response Received" : "Mark Not Received",
-      internal
-        ? `${received ? "Close" : "Reopen"} this question?${question ? ` "${question.text}"` : ""}${received ? " It moves to the bottom of the list." : ""}`
-        : `Mark this question as ${received ? "response received" : "not received"}?${question ? ` "${question.text}"` : ""}`,
-      () => handleSetRfiQuestionResponse(rfi, questionId, received)
-    );
   }
 
   // Requires every record already completed (button is disabled otherwise —
@@ -863,7 +936,7 @@ export default function SubmissionOverview({
   const client = mostCommonValue(records.map((r) => r.client));
   const teams = [...new Set(records.map((r) => r.team).filter(Boolean))];
   const creators = [...new Set(records.map((r) => r.created_by).filter(Boolean))];
-  const activity = buildCombinedActivity({ records, changeOrders, rfis, deletedEvents });
+  const activity = isClient ? buildClientActivity(rfis) : buildCombinedActivity({ records, changeOrders, rfis, deletedEvents });
   const latestRemark = [...records].reverse().find((r) => r.remarks)?.remarks;
 
   const statusCounts = records.reduce((acc, r) => {
@@ -880,8 +953,36 @@ export default function SubmissionOverview({
     project: projectName,
     job_number: projectDetail?.job_number || "",
     attention: projectDetail?.client_project_manager || "",
-    from: user?.username || "",
+    from: "Lee Luck",
   };
+
+  /** Client login: opens the CO application PDF (the same document staff download) in a new tab. */
+  async function openCoPdf(co) {
+    const win = window.open("", "_blank"); // opened before the await, so it isn't blocked as a popup
+    try {
+      const app = cleanApplication(applicationValues({ saved: co.application, defaults: coApplicationDefaults, notes: co.notes }));
+      const { pdfDoc } = await buildChangeOrderPdf(co, app);
+      const url = URL.createObjectURL(new Blob([await pdfDoc.save()], { type: "application/pdf" }));
+      if (win) win.location.href = url;
+      else window.open(url, "_blank");
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (e) {
+      win?.close();
+      toast.error(`Couldn't open the change order: ${e.message}`);
+    }
+  }
+
+  /** Client login: sends Approve / Reject / Revise & Resubmit from ClientCoResponseModal. */
+  async function submitCoResponse({ decision, comment }) {
+    if (!coResponse) return;
+    try {
+      const res = await respondCO.mutateAsync({ id: coResponse.co.id, decision, comment });
+      toast.success(res.message || "Response sent.");
+      setCoResponse((cur) => cur && { ...cur, decision: null }); // stays open, showing the answer just sent
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : "Couldn't send your response.");
+    }
+  }
 
   return (
     <>
@@ -955,7 +1056,8 @@ export default function SubmissionOverview({
           </div>
         </div>
 
-        <div className="lifecycle-track">
+        <div className="lifecycle-scroll">
+        <div className="lifecycle-track" style={{ "--lc-min": `${trackMinWidth}px` }}>
           <div
             className="lifecycle-track-line"
             style={{ left: `${posFor(0)}%`, width: `${posFor(stages.length - 1) - posFor(0)}%` }}
@@ -1010,12 +1112,14 @@ export default function SubmissionOverview({
             </button>
           ))}
         </div>
+        </div>
 
         <div className="lifecycle-footer">
           <span>
             Stage {currentIndex} of {stages.length} — {stages[currentIndex - 1].label}
           </span>
-          <span className={`lifecycle-pct ${pctClass}`}>{avgPct}%</span>
+          {/* A client sees no completion figure here. */}
+          {!isClient && <span className={`lifecycle-pct ${pctClass}`}>{avgPct}%</span>}
         </div>
       </div>
 
@@ -1047,26 +1151,44 @@ export default function SubmissionOverview({
                   <option key={t} value={t}>{t}</option>
                 ))}
               </select>
-              <select className="form-select" style={{ maxWidth: 180 }} value={subCompletedFilter} onChange={(e) => setSubCompletedFilter(e.target.value)}>
-                <option value="">Completed &amp; not completed</option>
-                <option value="Completed">Completed</option>
-                <option value="Not Completed">Not Completed</option>
-              </select>
             </div>
             <div className="detail-panel-body">
               {filteredSubmissions.length ? (
+                <>
+                {submissionGroups.filter((g) => g.rows.length).map((g) => {
+                // Only completed submissions await a BFA, so only that group has the BFA column.
+                const withBfa = g.key === "completed";
+                const gridClass = `submission-grid${withBfa ? " with-bfa" : ""}${isClient ? " no-pct" : ""}`;
+                // Due date, then Status. In the Completed group the status reads plain
+                // "COMPLETED" for everyone, without the "(OVERDUE nd)".
+                const statusBadge = (r) =>
+                  withBfa ? <StatusBadge status="COMPLETED" tag="completed" /> : <StatusBadge status={r.status} tag={r.tag} />;
+                const dateCell = (r) => (r.tentative_date && !isDone(r) ? "YTD" : fmtDateLong(r.due_date_raw) || "Not set");
+                return (
+                <div key={g.key} className="submission-group">
+                  <div className={`submission-group-title submission-group-${g.key}`}>
+                    <i className={`bi ${g.icon}`} /> {g.title} <span className="badge bg-secondary">{g.rows.length}</span>
+                  </div>
+                  {/* Column headings — every row of the group uses the same fixed grid. */}
+                  <div className={`${gridClass} submission-grid-head`} aria-hidden="true">
+                    <span>Submission</span>{withBfa && <span>BFA</span>}<span>Due Date</span><span>Status</span>{!isClient && <span>%</span>}<span className="text-end">Actions</span>
+                  </div>
                 <div className="submission-row-list">
-                  {filteredSubmissions.map((r) => (
-                    <div key={r.id} className="submission-row">
+                  {g.rows.map((r) => (
+                    <div key={r.id} className={`submission-row ${gridClass}`}>
                       <div className="submission-row-main">
                         <span className="submission-row-name">{r.submission_name}</span>
                         <span className="submission-row-type">{r.submission_type}</span>
                       </div>
-                      <div className="submission-row-right">
-                        <span className="submission-row-date">{fmtDateLong(r.sub_date_raw) || "Not set"}</span>
-                        <BfaTag record={r} />
-                        <StatusBadge status={r.status} tag={r.tag} />
-                        <span className="submission-row-pct">{r.percentage ?? 0}%</span>
+                        {/* Kept even when empty (e.g. a FAB, which needs no BFA), so every column lines up. */}
+                        {withBfa && <span className="sg-cell"><BfaTag record={r} /></span>}
+                        <span className="submission-row-date">
+                          {dateCell(r)}
+                          {!withBfa && !r.tentative_date && <HolidayFlag flag={holidayFlags.get(r.id)} />}
+                        </span>
+                        <span className="sg-cell">{statusBadge(r)}</span>
+                        {!isClient && <span className="sg-cell"><span className="submission-row-pct">{r.percentage ?? 0}%</span></span>}
+                        <div className="submission-row-actions">
                         <button
                           type="button"
                           className="btn btn-sm btn-outline-secondary"
@@ -1090,16 +1212,28 @@ export default function SubmissionOverview({
                             <i className="bi bi-trash" />
                           </button>
                         )}
-                      </div>
+                        </div>
                     </div>
                   ))}
                 </div>
-              ) : (
-                <div className="empty-state">
-                  <i className="bi bi-funnel" />
-                  <div>No matching submissions</div>
-                  <div className="text-muted small">Try a different filter</div>
                 </div>
+                );
+                })}
+                </>
+              ) : (
+                records.length ? (
+                  <div className="empty-state">
+                    <i className="bi bi-funnel" />
+                    <div>No matching submissions</div>
+                    <div className="text-muted small">Try a different filter</div>
+                  </div>
+                ) : (
+                  <div className="empty-state">
+                    <i className="bi bi-inbox" />
+                    <div>No submissions yet</div>
+                    <div className="text-muted small">Submissions added to this project will appear here</div>
+                  </div>
+                )
               )}
             </div>
           </div>
@@ -1112,16 +1246,18 @@ export default function SubmissionOverview({
                 title="Change Orders"
                 subtitle="Approved and pending changes to scope, cost, or schedule"
                 count={changeOrders.length}
-                actions={
+                actions={!isClient &&
                   <>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-outline-secondary"
-                      onClick={exportChangeOrdersCSV}
-                      disabled={!changeOrders.length}
-                    >
-                      <i className="bi bi-download" /> Export
-                    </button>
+                    {!viewOnly && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline-secondary"
+                        onClick={exportChangeOrdersCSV}
+                        disabled={!changeOrders.length}
+                      >
+                        <i className="bi bi-download" /> Export
+                      </button>
+                    )}
                     {canCreateCo && (
                       <button type="button" className="btn btn-sm btn-success" onClick={openCreateCO}>
                         <i className="bi bi-plus-lg" /> Add CO
@@ -1133,7 +1269,7 @@ export default function SubmissionOverview({
               {changeOrders.length > 0 && (
                 <div className="rfi-filter-bar rfi-filter-row">
                   <span className="rfi-filter-label">Filter:</span>
-                  <select
+                  {!isClient && <select
                     className="form-select form-select-sm rfi-filter-select"
                     value={coFilter}
                     onChange={(e) => setCoFilter(e.target.value)}
@@ -1148,7 +1284,7 @@ export default function SubmissionOverview({
                     {(awaitingApprovalCount > 0 || coFilter === "awaiting_approval") && (
                       <option value="awaiting_approval">Awaiting Approval ({awaitingApprovalCount})</option>
                     )}
-                  </select>
+                  </select>}
                   <select
                     className="form-select form-select-sm rfi-filter-select"
                     value={coTypeFilter}
@@ -1169,7 +1305,7 @@ export default function SubmissionOverview({
                       value={coSort}
                       onChange={(e) => setCoSort(e.target.value)}
                     >
-                      {Object.entries(CO_SORTS).map(([key, srt]) => (
+                      {Object.entries(CO_SORTS).filter(([key]) => !isClient || !key.startsWith("hours")).map(([key, srt]) => (
                         <option key={key} value={key}>
                           {srt.label}
                         </option>
@@ -1205,8 +1341,13 @@ export default function SubmissionOverview({
                         onApproval={confirmCoApproval}
                         onMarkup={() => setMarkupCoId(co.id)}
                         canMarkup={canMarkupCo(co)}
-                        showTotal={showCoTotal}
+                        clientView={isClient}
                         submissionOptions={records}
+                        onOpenPdf={isClient ? openCoPdf : undefined}
+                        onRespond={isClient ? (c, decision) => setCoResponse({ co: c, decision }) : undefined}
+                        // A reviewer has no Edit button, so the card itself opens the (read-only) details.
+                        onOpen={isClient ? (c) => setCoResponse({ co: c, decision: null }) : viewOnly ? openEditCO : undefined}
+                        showTotal={showCoTotal || isClient}
                       />
                     ))}
                   </div>
@@ -1239,7 +1380,7 @@ export default function SubmissionOverview({
                 title="RFI / Clarification"
                 subtitle="Questions and clarifications for this project"
                 count={rfis.length}
-                actions={
+                actions={!isClient && !viewOnly &&
                   <>
                     <button
                       type="button"
@@ -1269,18 +1410,21 @@ export default function SubmissionOverview({
               {rfis.length > 0 && (
                 <div className="rfi-filter-bar rfi-filter-row">
                   <span className="rfi-filter-label">Filter:</span>
-                  <select
-                    className="form-select form-select-sm rfi-filter-select"
+                  <MultiSelectDropdown
                     value={rfiFilter}
-                    onChange={(e) => setRfiFilter(e.target.value)}
-                    title="Filter by status"
-                  >
-                    <option value="All">All statuses</option>
-                    <option value="Awaiting Approval">Awaiting Approval</option>
-                    <option value="Pending">Pending</option>
-                    <option value="Overdue">Overdue</option>
-                    <option value="Returned">Returned</option>
-                  </select>
+                    onChange={setRfiFilter}
+                    placeholder="All statuses"
+                    options={[
+                      { header: "Status" },
+                      ...(isClient ? [] : [["status:Awaiting Approval", "Awaiting Approval"]]),
+                      ["status:Pending", "Pending"],
+                      ["status:Overdue", "Overdue"],
+                      ["status:Returned", "Returned"],
+                      ...(isClient
+                        ? []
+                        : [{ header: "Internal / External" }, ["scope:Internal", "Internal"], ["scope:External", "External"]]),
+                    ]}
+                  />
                   <select
                     className="form-select form-select-sm rfi-filter-select"
                     value={rfiTypeFilter}
@@ -1356,13 +1500,11 @@ export default function SubmissionOverview({
                               canEdit={canEditRfi}
                               canDelete={canDeleteRfis}
                               canApprove={canApproveRfi}
-                              onApprove={confirmApproveRfi}
-                              onEdit={openEditRfi}
+                              onApprove={setApproveTargetRfi}
                               onDelete={setDeleteTargetRfi}
-                              onView={() => setViewingRfiId(rfi.id)}
+                              onView={() => setMarkupRfiId(rfi.id)}
+                              onEmail={isClient || viewOnly ? undefined : () => setEmailRfiId(rfi.id)}
                               onMarkup={() => setMarkupRfiId(rfi.id)}
-                              onSetQuestionResponseReceived={confirmSetRfiQuestionResponse}
-                              submissionOptions={records}
                             />
                           ))}
                         </div>
@@ -1372,7 +1514,7 @@ export default function SubmissionOverview({
                   <div className="empty-state">
                     <i className="bi bi-funnel" />
                     <div>
-                      {rfiTypeFilter ? "No RFIs match these filters" : `No ${rfiFilter.toLowerCase()} RFIs`}
+                      {rfiFiltersActive ? "No RFIs match these filters" : "No RFIs"}
                     </div>
                     <div className="text-muted small">Try a different filter</div>
                   </div>
@@ -1389,14 +1531,15 @@ export default function SubmissionOverview({
         </div>
 
         <div className="detail-side">
-          <ProjectImagePanel
+          {/* A client login gets neither the project image nor the Project Details panel. */}
+          {!isClient && <ProjectImagePanel
             projectName={projectName}
             imageFilename={projectImageFilename}
             canEdit={canEdit}
             onChanged={onProjectImageChanged}
-          />
+          />}
 
-          <div className="detail-panel">
+          {!isClient && <div className="detail-panel">
             <PanelHeader
               icon="bi-info-circle-fill"
               color="blue"
@@ -1409,10 +1552,12 @@ export default function SubmissionOverview({
                   <div className="dp-field-label">Client</div>
                   <div className="dp-field-value">{client || "—"}</div>
                 </div>
-                <div className="dp-field">
-                  <div className="dp-field-label">Team</div>
-                  <div className="dp-field-value">{teams.join(", ") || "Unassigned"}</div>
-                </div>
+                {!isClient && (
+                  <div className="dp-field">
+                    <div className="dp-field-label">Team</div>
+                    <div className="dp-field-value">{teams.join(", ") || "Unassigned"}</div>
+                  </div>
+                )}
                 <div className="dp-field">
                   <div className="dp-field-label">Start Date</div>
                   <div className="dp-field-value">{fmtDateLong(stages[0].date) || "Not set"}</div>
@@ -1425,10 +1570,12 @@ export default function SubmissionOverview({
                   <div className="dp-field-label">Type</div>
                   <div className="dp-field-value">{typeStage.submissionType || "—"}</div>
                 </div>
-                <div className="dp-field">
-                  <div className="dp-field-label">Created By</div>
-                  <div className="dp-field-value">{creators.join(", ") || "—"}</div>
-                </div>
+                {!isClient && (
+                  <div className="dp-field">
+                    <div className="dp-field-label">Created By</div>
+                    <div className="dp-field-value">{creators.join(", ") || "—"}</div>
+                  </div>
+                )}
                 <div className="dp-field">
                   <div className="dp-field-label">OFA Completed</div>
                   <div className="dp-field-value">{ofaCompleted ? fmtDateTimeLong(ofaCompletedAt) || "Yes" : "Not yet"}</div>
@@ -1453,7 +1600,7 @@ export default function SubmissionOverview({
                 ))}
               </div>
             </div>
-          </div>
+          </div>}
 
           {linksRecordId && (
             <div className="detail-panel">
@@ -1474,7 +1621,7 @@ export default function SubmissionOverview({
               icon="bi-clock-history"
               color="teal"
               title="Activity"
-              subtitle="Recent updates and changes"
+              subtitle={isClient ? "Your recent responses" : "Recent updates and changes"}
             />
             <div className="detail-panel-body">
               {activity.length ? (
@@ -1484,7 +1631,7 @@ export default function SubmissionOverview({
                     <div>
                       <div className="activity-title">{ev.title}</div>
                       <div className="activity-meta">
-                        {ev.user} · {ev.dateStr}
+                        {!isClient && `${ev.user} · `}{ev.dateStr}
                       </div>
                     </div>
                   </div>
@@ -1505,7 +1652,7 @@ export default function SubmissionOverview({
         footer={
           <>
             <button className="btn btn-secondary" onClick={() => setPendingAction(null)}>Cancel</button>
-            <button className="btn btn-primary" onClick={confirmPendingAction}>Confirm</button>
+            <button className="btn btn-primary" onClick={confirmPendingAction} disabled={updateRfi.isPending || approveRfiMutation.isPending}>Confirm</button>
           </>
         }
       >
@@ -1534,14 +1681,15 @@ export default function SubmissionOverview({
                 <div className="dp-field-label">Submission #</div>
                 <div className="dp-field-value">#{r.id}</div>
               </div>
-              <div className="dp-field">
+              {!isClient && <div className="dp-field">
                 <div className="dp-field-label">Sub Date</div>
                 <div className="dp-field-value">{fmtDateLong(r.sub_date_raw) || "Not set"}</div>
-              </div>
+              </div>}
               <div className="dp-field">
                 <div className="dp-field-label">Due Date</div>
                 <div className="dp-field-value">{fmtDateLong(r.due_date_raw) || "Not set"}</div>
               </div>
+              {!isClient && <>
               <div className="dp-field">
                 <div className="dp-field-label">Team</div>
                 <div className="dp-field-value">{r.team || "—"}</div>
@@ -1554,6 +1702,7 @@ export default function SubmissionOverview({
                 <div className="dp-field-label">Percentage</div>
                 <div className="dp-field-value">{r.percentage ?? 0}%</div>
               </div>
+              </>}
             </div>
             <div className="dot-popup-status">
               <StatusBadge status={r.status} tag={r.tag} />
@@ -1588,6 +1737,16 @@ export default function SubmissionOverview({
         livePoints={editingCoLive?.points}
         // New CO: Mark Up creates it first (same roles as marking up, see canMarkupCo).
         onCreateAndMarkup={!editingCO && canEditRfi ? (form) => submitChangeOrder(form, { thenMarkup: true }) : undefined}
+        // Opened from a Reminders link by someone who can't edit this CO: view only.
+        readOnly={!!editingCO && !canEditCo(editingCO)}
+        // The client's Approve / Reject / Revise & Resubmit answers, so their comments are in view while revising.
+        readOnlyExtra={
+          editingCoLive?.client_responses?.length ? (
+            <div className="co-client-panel">
+              <ClientResponseHistory responses={editingCoLive.client_responses} title="Client response" />
+            </div>
+          ) : null
+        }
       />
 
       {deleteTargetCO && (
@@ -1609,6 +1768,25 @@ export default function SubmissionOverview({
         </div>
       )}
 
+      {/* Client login: the CO's details, read-only, with their Approve / Reject / Revise & Resubmit below. */}
+      {isClient && (
+        <CreateChangeOrderModal
+          open={!!coResponseLive}
+          readOnly
+          initial={coResponseLive}
+          onClose={() => setCoResponse(null)}
+          onSubmit={() => {}}
+          submissionOptions={records}
+          applicationDefaults={coApplicationDefaults}
+          onOpenPdf={openCoPdf}
+          readOnlyExtra={
+            coResponseLive && (
+              <ClientCoResponsePanel co={coResponseLive} decision={coResponse?.decision} onSubmit={submitCoResponse} submitting={respondCO.isPending} />
+            )
+          }
+        />
+      )}
+
       <CreateRfiModal
         open={rfiModalOpen}
         onClose={() => {
@@ -1620,29 +1798,17 @@ export default function SubmissionOverview({
         initial={editingRfi}
         submissionOptions={records}
         canAnswerInternal={canApproveRfi}
+        approveOnSave={approveOnSave}
+        onCreateAndMarkup={!editingRfi && canEditRfi ? (form) => saveRfi(form, false, { thenMarkup: true }) : undefined}
       />
 
       {/* Rendered here, outside .detail-panel, deliberately — .detail-panel:hover
        * applies a `transform`, which turns it into the containing block for any
        * position:fixed descendant (see .settings-permission-card:hover's comment
-       * in globals.css for the same issue), clipping this modal to the panel's
-       * bounds instead of the viewport whenever the mouse is still over the panel. */}
-      <RfiDetailsModal
-        open={!!viewingRfi}
-        onClose={() => setViewingRfiId(null)}
-        rfi={viewingRfi}
-        canEdit={canEditRfi}
-        canDelete={canDeleteRfis}
-        onEdit={openEditRfi}
-        onDelete={setDeleteTargetRfi}
-        onSetQuestionResponseReceived={confirmSetRfiQuestionResponse}
-        canApprove={canApproveRfi}
-        onApprove={confirmApproveRfi}
-        onAnswerQuestion={handleAnswerRfiQuestion}
-        submissionOptions={records}
-      />
-
-      <RfiMarkupWorkspace open={!!markupRfi} onClose={() => setMarkupRfiId(null)} rfi={markupRfi} canEdit={canEditRfi} />
+       * in globals.css), clipping it to the panel instead of the viewport. */}
+      <ApproveRfiModal rfi={approveTargetRfi} onClose={() => setApproveTargetRfi(null)} onApprove={() => approveRfi(approveTargetRfi)} />
+      <RfiEmailModal rfiId={emailRfiId} onClose={() => setEmailRfiId(null)} />
+      <RfiMarkupWorkspace open={!!markupRfi} onClose={() => setMarkupRfiId(null)} rfi={markupRfi} canEdit={canEditRfi} submissionOptions={records} />
       <RfiMarkupWorkspace
         open={!!markupCo}
         onClose={() => setMarkupCoId(null)}

@@ -20,7 +20,7 @@ function Totals({ totals, muted = false }) {
 /**
  * Unbilled $ per Project Manager and Team Lead on the Management Dashboard —
  * completed billable submissions without an invoice number yet, split by
- * submission type (OFA, FAB, …). Click a person to see it per project. Data
+ * Total OFA / Total FAB (submission types grouped server-side). Click a person to see it per project. Data
  * comes pre-aggregated from GET /api/management-dashboard/submissions
  * (`unbilled`), following the dashboard's filters.
  */

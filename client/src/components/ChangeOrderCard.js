@@ -1,6 +1,7 @@
 "use client";
 import { getChangeOrderStatus } from "../lib/changeOrderStatus";
 import StatusBadge from "./StatusBadge";
+import { CO_CLIENT_DECISIONS, ClientResponseHistory } from "./ClientCoResponsePanel";
 
 function fmtDateLong(iso) {
   if (!iso) return "";
@@ -32,7 +33,11 @@ export default function ChangeOrderCard({
   onMarkup,
   canMarkup = false,
   showTotal = true,
+  clientView = false, // a client login: no internal finance status or staff name
   submissionOptions = [],
+  onOpenPdf, // client login: opens the CO application PDF
+  onRespond, // client login: (co, decision) — opens the CO's details with that answer picked
+  onOpen, // client login: clicking the card opens the CO's details (read-only, plus the client's answer)
 }) {
   const status = getChangeOrderStatus(co);
   // Approved is already spelled out in the "Approved by …" line below, so skip the pill for it.
@@ -43,7 +48,15 @@ export default function ChangeOrderCard({
     (id) => submissionOptions.find((s) => String(s.id) === String(id)) || { id, submission_name: "" }
   );
   return (
-    <div className="co-card">
+    <div
+      id={`co-card-${co.id}`}
+      className={`co-card${onOpen ? " co-card-clickable" : ""}`}
+      onClick={onOpen ? (e) => !e.target.closest("button, a, details") && onOpen(co) : undefined}
+      role={onOpen ? "button" : undefined}
+      tabIndex={onOpen ? 0 : undefined}
+      onKeyDown={onOpen ? (e) => e.target === e.currentTarget && (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen(co)) : undefined}
+      title={onOpen ? "Open the change order" : undefined}
+    >
       <div className="co-card-top">
         <div className="co-card-left">
           <span className="co-number-pill">CO{co.co_number}</span>
@@ -53,9 +66,11 @@ export default function ChangeOrderCard({
 
       <div className="co-card-status-row">
         <div className="co-card-pills">
-          <span className={`co-status-pill co-status-${status.key}`}>
-            <i className={`bi ${status.icon}`} /> {status.label.toUpperCase()}
-          </span>
+          {!clientView && (
+            <span className={`co-status-pill co-status-${status.key}`}>
+              <i className={`bi ${status.icon}`} /> {status.label.toUpperCase()}
+            </span>
+          )}
           {approvalPill && (
             <span
               className={`co-status-pill co-approval-${approvalPill.key}`}
@@ -66,6 +81,17 @@ export default function ChangeOrderCard({
           )}
         </div>
         <div className="co-card-actions">
+          {onOpenPdf && (
+            <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => onOpenPdf(co)} title="Open the change order (PDF)">
+              <i className="bi bi-file-earmark-pdf" /> Open CO
+            </button>
+          )}
+          {onRespond && co.can_respond &&
+            Object.entries(CO_CLIENT_DECISIONS).map(([key, d]) => (
+              <button key={key} type="button" className={`btn btn-sm ${key === "Approved" ? d.btn : d.outline}`} onClick={() => onRespond(co, key)}>
+                <i className={`bi ${d.icon}`} /> {d.label}
+              </button>
+            ))}
           {showApprovalButtons && co.approval !== "Approved" && (
             <button type="button" className="btn btn-sm btn-success" onClick={() => onApproval(co, "Approved")}>
               <i className="bi bi-check-lg" /> Approve
@@ -102,20 +128,8 @@ export default function ChangeOrderCard({
 
       {co.notes && <div className="co-notes">{co.notes}</div>}
 
-      {(co.change_items || []).length > 0 && (
-        <div className="co-item-list">
-          {co.change_items.map((it, idx) => (
-            <div className="co-item-line" key={idx}>
-              <span>{it.description}</span>
-              {showTotal && (
-                <span className="co-item-line-amount">
-                  {co.currency || "USD"} {Number(it.amount ?? 0).toFixed(2)}
-                </span>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+      {/* The client's answer (Approve / Reject / Revise & Resubmit) — the latest, with earlier ones folded away. */}
+      <ClientResponseHistory responses={co.client_responses || []} title={clientView ? "Your response" : "Client response"} />
 
       {co.requires_approval && co.approval !== "Pending" && (
         <div className="co-approval-info">
@@ -172,11 +186,13 @@ export default function ChangeOrderCard({
         )}
       </div>
 
-      <div className="co-card-bottom">
-        <div className="co-created-by">
-          <i className="bi bi-person" /> {co.created_by || "—"}
+      {!clientView && (
+        <div className="co-card-bottom">
+          <div className="co-created-by">
+            <i className="bi bi-person" /> {co.created_by || "—"}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

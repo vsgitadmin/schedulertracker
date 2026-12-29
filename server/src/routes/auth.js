@@ -3,6 +3,8 @@ const createSafeRouter = require("../utils/safeRouter");
 const { User } = require("../models");
 const { writeLog } = require("../services/logging");
 const { requireAuth } = require("../middleware/auth");
+const loginLimiter = require("../services/loginLimiter");
+const { verifyPassword, burnVerifyTime } = require("../services/passwords");
 const {
   canEditInvoiceReleased,
   canUpdateRecords,
@@ -14,24 +16,77 @@ const {
 
 const router = createSafeRouter();
 
-/** GET /api/auth/usernames — populates the login page's searchable name picker. */
-router.get("/usernames", async (req, res) => {
-  const users = await User.find({}).sort({ username: 1 }).select("username").lean();
-  res.json({ usernames: users.map((u) => u.username) });
-});
+/** The user a login identifier names: an email (anything with "@") or a username.
+ * Usernames match case-insensitively (an exact match wins), as the login page no longer
+ * offers a name list that would correct the case. */
+async function findLoginUser(identifier) {
+  if (identifier.includes("@")) {
+    const byEmail = await User.findOne({ email: identifier.toLowerCase() });
+    if (byEmail) return byEmail;
+    // Fall through: a username could itself contain "@".
+  }
+  const exact = await User.findOne({ username: identifier });
+  if (exact) return exact;
+  const esc = identifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return User.findOne({ username: new RegExp(`^${esc}$`, "i") });
+}
 
-/** POST /api/auth/login — { username, password } */
+/** POST /api/auth/login — { username, password }; `username` may be the username or the user's email. */
 router.post("/login", async (req, res) => {
-  const name = String(req.body.username || "").trim();
+  const identifier = String(req.body.username || "").trim();
   const pw = String(req.body.password || "").trim();
 
-  if (!name) {
-    return res.status(400).json({ ok: false, error: "Please enter your name." });
+  if (!identifier) {
+    return res.status(400).json({ ok: false, error: "Please enter your username or email." });
   }
-  const user = await User.findOne({ username: name });
-  if (!user || user.password !== pw) {
-    return res.status(401).json({ ok: false, error: "Incorrect name or password." });
+  const user = await findLoginUser(identifier);
+  // One count per account however it's named (username or email); unknown names by their text.
+  const limitKey = loginLimiter.keyFor(req.ip, user ? `u:${user._id}` : `n:${identifier.toLowerCase()}`);
+
+  const waitMs = loginLimiter.lockedFor(limitKey);
+  if (waitMs > 0) {
+    const mins = Math.ceil(waitMs / 60000);
+    return res.status(429).json({
+      ok: false,
+      error: `Too many wrong passwords. Try again in ${mins} minute${mins === 1 ? "" : "s"}.`,
+      remaining_attempts: 0,
+      retry_after_seconds: Math.ceil(waitMs / 1000),
+    });
   }
+
+  let pwOk = false;
+  if (user) {
+    const check = await verifyPassword(pw, user.password);
+    pwOk = check.ok;
+    // A legacy plain-text (or outdated) password: store it hashed now that we know it.
+    if (check.needsRehash) {
+      await User.updateOne({ _id: user._id }, { $set: { password: pw } }); // the model hook hashes it
+      writeLog("PASSWORD-HASHED", "Plain-text password converted to a hash at login", user.username);
+    }
+  } else {
+    await burnVerifyTime(pw); // same delay as a real check
+  }
+
+  if (!pwOk) {
+    const { remaining, lockedMs } = loginLimiter.recordFailure(limitKey);
+    if (lockedMs > 0) {
+      if (user) writeLog("LOGIN-LOCKED", `Locked after ${loginLimiter.MAX_ATTEMPTS} wrong passwords | ip=${req.ip}`, user.username);
+      const mins = Math.ceil(lockedMs / 60000);
+      return res.status(429).json({
+        ok: false,
+        error: `Too many wrong passwords. Try again in ${mins} minute${mins === 1 ? "" : "s"}.`,
+        remaining_attempts: 0,
+        retry_after_seconds: Math.ceil(lockedMs / 1000),
+      });
+    }
+    return res.status(401).json({
+      ok: false,
+      error: `Incorrect username/email or password. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`,
+      remaining_attempts: remaining,
+    });
+  }
+
+  loginLimiter.reset(limitKey);
 
   req.session.username = user.username;
   req.session.role = user.role;
@@ -49,6 +104,7 @@ router.post("/login", async (req, res) => {
       username: user.username,
       role: user.role,
       birthday: user.birthday || "",
+      client_name: user.clientName || "",
       can_edit_invoice_released: await canEditInvoiceReleased(user._id, user.role),
       can_update_records: await canUpdateRecords(user._id, user.role),
       can_delete_records: await canDeleteRecords(user._id, user.role),
@@ -102,6 +158,7 @@ router.get("/me", requireAuth, async (req, res) => {
       username: user.username,
       role: user.role,
       birthday: user.birthday || "",
+      client_name: user.clientName || "",
       can_edit_invoice_released: await canEditInvoiceReleased(user._id, user.role),
       can_update_records: await canUpdateRecords(user._id, user.role),
       can_delete_records: await canDeleteRecords(user._id, user.role),

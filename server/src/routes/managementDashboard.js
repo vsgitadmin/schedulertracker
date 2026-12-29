@@ -8,8 +8,16 @@ const { loadRows, applyFilters, findSubmission, saveSubmission, targetRow, targe
 
 const router = createSafeRouter();
 
-// Column order for the Unbilled by TL / PM table; any other types follow alphabetically.
-const TYPE_ORDER = ["OFA", "FAB", "REAPPROVAL", "REVISION", "FOR REVIEW", "FIELD USE"];
+// Columns of the Unbilled by TL / PM table: submission types rolled up into
+// Total OFA / Total FAB, same grouping as the Project Dashboard
+// (routes/projectDashboard.js). Any other type lands in "Other".
+const OFA_TYPES = new Set(["OFA", "REAPPROVAL", "REVISION", "FOR REVIEW"]);
+const FAB_TYPES = new Set(["FAB", "FIELD USE"]);
+const TYPE_ORDER = ["Total OFA", "Total FAB", "Other"];
+function typeGroup(row) {
+  const type = String(row.submission_type || "").trim().toUpperCase();
+  return OFA_TYPES.has(type) ? "Total OFA" : FAB_TYPES.has(type) ? "Total FAB" : "Other";
+}
 
 /** Accumulates amounts per currency: { USD: 1200, EUR: 50 }. */
 function addAmount(bucket, row) {
@@ -26,8 +34,7 @@ function summarizeUnbilled(rows, withProjects) {
   const total = {};
   const projects = new Map();
   for (const r of rows) {
-    const type = String(r.submission_type || "").trim().toUpperCase() || "OTHER";
-    addAmount((byType[type] ||= {}), r);
+    addAmount((byType[typeGroup(r)] ||= {}), r);
     addAmount(total, r);
     if (withProjects) {
       if (!projects.has(r.project)) projects.set(r.project, []);
@@ -83,8 +90,9 @@ async function unbilledByPerson(rows) {
   const roleRank = { management: 0, team_lead: 1, other: 2, unassigned: 3 };
   people.sort((a, b) => roleRank[a.role] - roleRank[b.role] || a.name.localeCompare(b.name));
 
-  const present = new Set(unbilled.map((r) => String(r.submission_type || "").trim().toUpperCase() || "OTHER"));
-  const types = [...TYPE_ORDER.filter((t) => present.has(t)), ...[...present].filter((t) => !TYPE_ORDER.includes(t)).sort()];
+  // Total OFA / Total FAB always show; "Other" only when such submissions exist.
+  const present = new Set(unbilled.map(typeGroup));
+  const types = TYPE_ORDER.filter((t) => t !== "Other" || present.has(t));
   return { types, people, grand: summarizeUnbilled(unbilled, false) };
 }
 

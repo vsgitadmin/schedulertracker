@@ -2,13 +2,16 @@
 // (layout follows VectorShades' Change Order template, e.g. "2569_VS CO-12.pdf"):
 // header with logo / CO # / date, customer & project block, areas revised,
 // description of contract change, contract documents vs. updated shop
-// drawings, the detailed account (the CO's Description of Changes), the
+// drawings, the detailed account (its own field, or the CO's Description of
+// Changes when that is blank), the
 // additional detailing time & cost, and a blank client-authorization block.
 // Built in the browser with pdf-lib (loaded on demand), like rfiMarkupExport.js.
 
 const LOGO_URL = "/vs-logo_full.jpg"; // 572×168
 const LOGO_ASPECT = 572 / 168;
-const COMPANY_ADDRESS = "4800 Hampden Lane, Suite 200, Bethesda, MD 20814 - Tel: (703)286-7617";
+// "FROM:" on every CO application, whatever project or user it comes from.
+const CO_FROM = "Lee Luck";
+const COMPANY_ADDRESS ="4800 Hampden Lane, Suite 200, Bethesda, MD 20814 - Tel: (703)286-7617";
 
 let pdfLibPromise = null;
 const loadPdfLib = () => (pdfLibPromise ||= import("pdf-lib"));
@@ -45,7 +48,8 @@ function canEncode(font, text) {
 /** Greedy word-wrap of `text` into lines no wider than maxW. */
 function wrap(font, text, size, maxW) {
   const out = [];
-  for (const para of encodable(font, text).split(/\r?\n/)) {
+  for (const raw of String(text ?? "").split(/\r?\n/)) {
+    const para = encodable(font, raw.replace(/\t/g, " ")); // per line: a newline itself isn't encodable
     let line = "";
     for (const word of para.split(/\s+/).filter(Boolean)) {
       const next = line ? `${line} ${word}` : word;
@@ -124,6 +128,7 @@ function saveBlob(blob, filename) {
  *         currency, change_items [{ description }].
  * `app` — the application details (all optional): customer, attention, cc,
  *         project, job_number, from, areas_revised, description,
+ *         detailed_account (blank = the CO's change_items are listed),
  *         contract_docs [{ text, date }], shop_drawings [{ text, date }].
  */
 export async function downloadChangeOrderPdf(co, app = {}) {
@@ -197,7 +202,7 @@ export async function buildChangeOrderPdf(co, app = {}) {
   const infoRows = [
     ["CUSTOMER:", app.customer, "PROJECT:", app.project],
     ["ATTENTION:", app.attention, "JOB #:", app.job_number],
-    ["CC:", app.cc, "FROM:", app.from],
+    ["CC:", app.cc, "FROM:", CO_FROM],
   ];
   const infoTop = y;
   infoRows.forEach(([l1, v1, l2, v2], i) => {
@@ -269,16 +274,20 @@ export async function buildChangeOrderPdf(co, app = {}) {
   vline(MID, tableTop + 4, y - 3);
   hline(L, R, y, 0.9);
 
-  // ── Detailed account (the CO's Description of Changes) ─────────────────
+  // ── Detailed account (typed, else the Description of Changes) ─────────────────
   // The bottom section has a fixed height; the account takes whatever room is left.
   const SECTION_TOP = 520;
   text("DETAILED ACCOUNT:", L + 9, y + 12, 8, bold);
   y += 12;
   const items = (co.change_items || []).map((it) => (it?.description || "").trim()).filter(Boolean);
   let acctLines = [];
-  items.forEach((d, i) => {
-    wrap(font, `${i + 1}. ${d}`, 8, R - L - 30).forEach((l, li) => acctLines.push(li ? `    ${l}` : l));
-  });
+  if ((app.detailed_account || "").trim()) {
+    acctLines = wrap(font, app.detailed_account, 8, R - L - 30);
+  } else {
+    items.forEach((d, i) => {
+      wrap(font, `${i + 1}. ${d}`, 8, R - L - 30).forEach((l, li) => acctLines.push(li ? `    ${l}` : l));
+    });
+  }
   const room = SECTION_TOP - 6 - y;
   let rowH = 13;
   const wanted = Math.max(Math.floor(room / rowH), acctLines.length);
@@ -304,32 +313,41 @@ export async function buildChangeOrderPdf(co, app = {}) {
   const leftCx = (L + MID) / 2;
   const hours = Number(co.hours) || 0;
   const rate = Number(co.amount) || 0;
-  textCenter("ADDITIONAL DETAILING TIME", leftCx, 600, 10, bold);
-  hline(L + 14, MID - 14, 630);
+  const peFee = Number(co.pe_fee ?? co.peFee) || 0;
+  textCenter("ADDITIONAL DETAILING TIME", leftCx, 588, 10, bold);
+  hline(L + 14, MID - 14, 606);
+  const padU = 8; // underline overhang each side of the underlined values
+  // Draws a centred row of [text, size, font, underlined, gapAfter] parts.
+  const drawRow = (parts, y) => {
+    const widths = parts.map(([s, size, f, u]) => f.widthOfTextAtSize(encodable(f, s), size) + (u ? 2 * padU : 0));
+    let px = leftCx - (widths.reduce((a, b) => a + b, 0) + parts.reduce((a, p) => a + p[4], 0)) / 2;
+    parts.forEach(([s, size, f, u, gap], i) => {
+      text(s, px + (u ? padU : 0), y, size, f);
+      if (u) hline(px, px + widths[i], y + 3);
+      px += widths[i] + gap;
+    });
+  };
   // "TOTAL:  16  HRS.  @  $65" with the hours and rate underlined.
-  const hoursS = fmtHours(hours);
-  const rateS = fmtMoney(bold, rate, co.currency);
-  const parts = [
+  drawRow([
     ["TOTAL:", 9.5, bold, false, 12],
-    [hoursS, 11, bold, true, 10],
+    [fmtHours(hours), 11, bold, true, 10],
     ["HRS.", 7.5, bold, false, 10],
     ["@", 8.5, bold, false, 10],
-    [rateS, 11, bold, true, 0],
-  ];
-  const padU = 8; // underline overhang each side of the underlined values
-  const widths = parts.map(([s, size, f, u]) => f.widthOfTextAtSize(encodable(f, s), size) + (u ? 2 * padU : 0));
-  let px = leftCx - (widths.reduce((a, b) => a + b, 0) + parts.reduce((a, p) => a + p[4], 0)) / 2;
-  parts.forEach(([s, size, f, u, gap], i) => {
-    text(s, px + (u ? padU : 0), 648, size, f);
-    if (u) hline(px, px + widths[i], 651);
-    px += widths[i] + gap;
-  });
-  hline(L + 14, MID - 14, 662);
-  textCenter("TOTAL ADDITIONAL DETAILING COST", leftCx, 684, 10, bold);
-  const totalS = fmtMoney(bold, hours * rate, co.currency);
+    [fmtMoney(bold, rate, co.currency), 11, bold, true, 0],
+  ], peFee > 0 ? 624 : 634);
+  // "PE S&S CALC FEE:  $X" with the fee underlined — only when there is a fee.
+  if (peFee > 0) {
+    drawRow([
+      ["PE S&S CALC FEE:", 9.5, bold, false, 12],
+      [fmtMoney(bold, peFee, co.currency), 11, bold, true, 0],
+    ], 644);
+  }
+  hline(L + 14, MID - 14, 656);
+  textCenter("TOTAL ADDITIONAL DETAILING COST", leftCx, 676, 10, bold);
+  const totalS = fmtMoney(bold, hours * rate + peFee, co.currency);
   const totalW = Math.max(70, bold.widthOfTextAtSize(encodable(bold, totalS), 11.5) + 20);
-  textCenter(totalS, leftCx, 704, 11.5, bold);
-  hline(leftCx - totalW / 2, leftCx + totalW / 2, 708, 0.9);
+  textCenter(totalS, leftCx, 698, 11.5, bold);
+  hline(leftCx - totalW / 2, leftCx + totalW / 2, 702, 0.9);
 
   // ── Client authorization (left blank for the client) ───────────────────
   const rightCx = (MID + R) / 2 + 6;
@@ -376,6 +394,6 @@ export async function buildChangeOrderPdf(co, app = {}) {
   pdfDoc.setTitle(`${title} - ${app.project || "Change Order"}`, { showInWindowTitleBar: true });
   pdfDoc.setSubject([app.project, app.customer].filter(Boolean).join(" - "));
   pdfDoc.setAuthor("VectorShades");
-  pdfDoc.setCreator("Schedule Tracker - Change Order");
+  pdfDoc.setCreator("Project One - Change Order");
   return { pdfDoc, title };
 }

@@ -1,4 +1,5 @@
 "use client";
+import { SkeletonBlock } from "../../../components/Skeleton";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import AppLayout from "../../../components/AppLayout";
@@ -6,6 +7,9 @@ import MultiSelectDropdown from "../../../components/MultiSelectDropdown";
 import PageHero from "../../../components/PageHero";
 import { useToast } from "../../../lib/ToastContext";
 import { api, ApiError } from "../../../lib/api";
+import StickyTableWrap from "../../../components/StickyTableWrap";
+import { useAuth } from "../../../lib/AuthContext";
+import { isReviewer } from "../../../lib/roles";
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
@@ -131,7 +135,7 @@ function AmountInput({ value, invalid, label, onChange, disabled }) {
  * the server, so a row differing from it is "changed". `dirtyRef` tells the
  * page's month picker whether there are unsaved edits to warn about.
  */
-function TargetForm({ data, dirtyRef }) {
+function TargetForm({ data, dirtyRef, readOnly }) {
   const toast = useToast();
   const [saved, setSaved] = useState(() => seedValues(data.rows));
   const [values, setValues] = useState(saved);
@@ -238,7 +242,7 @@ function TargetForm({ data, dirtyRef }) {
 
   return (
     <>
-      <div className="d-flex align-items-center flex-wrap gap-2 mb-2">
+      {!readOnly && <div className="d-flex align-items-center flex-wrap gap-2 mb-2">
         <button className="btn btn-outline-secondary btn-sm" disabled={!copyable.length} onClick={copyPrevious}>
           <i className="bi bi-copy me-1" />
           Copy {monthLabel(data.previous_month)} targets
@@ -277,10 +281,11 @@ function TargetForm({ data, dirtyRef }) {
             Save all
           </button>
         </div>
-      </div>
+      </div>}
 
       {/* Not the usual overflow: auto wrapper, which would clip the admin rows' link picker. */}
-      <div className="table-wrap table-wrap-page-sticky theme-emerald">
+      <fieldset disabled={readOnly} style={{ minWidth: 0 }}>
+      <StickyTableWrap className="theme-emerald">
         <table className="table table-sm table-hover align-middle mb-0 billing-table">
           <colgroup>
             <col style={{ width: 70 }} />
@@ -307,7 +312,7 @@ function TargetForm({ data, dirtyRef }) {
                   <td className="cl-primary text-truncate" title={r.team}>{r.team}</td>
                   <td className="cl-muted">{ROLE_LABELS[r.role]}</td>
                   <td>
-                    {r.role === "admin" && row.auto ? (
+                    {r.role === "admin" && row.auto && !readOnly ? (
                       <>
                         <MultiSelectDropdown
                           searchable
@@ -405,12 +410,15 @@ function TargetForm({ data, dirtyRef }) {
             </tfoot>
           )}
         </table>
-      </div>
+      </StickyTableWrap>
+      </fieldset>
     </>
   );
 }
 
 export default function ManageTargetsPage() {
+  const { user } = useAuth();
+  const readOnly = isReviewer(user);
   const [month, setMonthState] = useState(currentMonth);
   const dirtyRef = useRef(0);
 
@@ -434,8 +442,8 @@ export default function ManageTargetsPage() {
       <PageHero
         theme="emerald"
         icon="bi-bullseye"
-        title="Set Targets & Bonus"
-        meta="Set each team lead, management and admin user's monthly target and bonus. The bonus defaults to 35/30 of the target and can be changed. A management or admin user on Auto gets the sum of their linked users. For an admin on Auto, choose those management users and team leads in their row."
+        title={readOnly ? "Targets & Bonus" : "Set Targets & Bonus"}
+        meta={readOnly ? "Each team lead, management and admin user's monthly target and bonus" : "Set each team lead, management and admin user's monthly target and bonus. The bonus defaults to 35/30 of the target and can be changed. A management or admin user on Auto gets the sum of their linked users. For an admin on Auto, choose those management users and team leads in their row."}
         right={
           <a href="/targets" className="btn btn-light btn-sm">
             <i className="bi bi-arrow-left me-1" /> Back to Target
@@ -465,11 +473,11 @@ export default function ManageTargetsPage() {
       </div>
 
       {data ? (
-        <TargetForm key={month} data={data} dirtyRef={dirtyRef} />
+        <TargetForm key={month} data={data} dirtyRef={dirtyRef} readOnly={readOnly} />
       ) : isError ? (
         <div className="text-center text-danger py-4">Failed to load targets.</div>
       ) : (
-        <div className="text-center py-4"><div className="spinner-border text-secondary" role="status" /></div>
+        <SkeletonBlock rows={5} />
       )}
     </AppLayout>
   );

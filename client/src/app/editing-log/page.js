@@ -11,6 +11,7 @@ import EditingLogGrid from "../../components/EditingLogGrid";
 import { useAuth } from "../../lib/AuthContext";
 import { api, ApiError, API_URL, SERVER_ORIGIN } from "../../lib/api";
 import { useToast } from "../../lib/ToastContext";
+import { isReviewer } from "../../lib/roles";
 
 const DONE_FIELDS = { detailed_by_done: "Detailed By", checked_by_done: "Checked By", corrected_by_done: "Corrected By", qc_comment_done: "QC Comment" };
 
@@ -26,6 +27,7 @@ function normFillRange(s) {
 
 export default function EditingLogPage() {
   const { user } = useAuth();
+  const canEdit = !isReviewer(user);
   const toast = useToast();
   const qc = useQueryClient();
   const { data: meta } = useQuery({ queryKey: ["editing-log-meta"], queryFn: () => api.get("/editing-log/meta"), enabled: !!user });
@@ -122,6 +124,7 @@ export default function EditingLogPage() {
   }, [page, selProject, selClient, search, qcFilter, sheetType]);
 
   function startFillSelect(r, c) {
+    if (!canEdit) return;
     setFillAnchor({ r, c });
     setFillSel({ r1: r, c1: c, r2: r, c2: c });
   }
@@ -168,7 +171,8 @@ export default function EditingLogPage() {
   }
 
   // ── Inline cell edit (double-click) ──────────────────
-  const [editingCell, setEditingCell] = useState(null); // { id, field, value }
+  const [editingCell, setEditingCellState] = useState(null); // { id, field, value }
+  const setEditingCell = (cell) => canEdit && setEditingCellState(cell);
   async function saveCell() {
     try {
       await api.post("/editing-log/update-cell", { id: editingCell.id, field: editingCell.field, value: editingCell.value });
@@ -287,7 +291,7 @@ export default function EditingLogPage() {
         icon="bi-pencil-square"
         title="Editing Log"
         meta={`${listing?.total ?? 0} rows`}
-        right={
+        right={canEdit &&
           <>
             <button className="btn btn-sm btn-light" onClick={handleExport}><i className="bi bi-download" /> Export</button>
             <button className="btn btn-sm btn-light" onClick={() => setBulkOpen(true)}><i className="bi bi-arrow-repeat" /> Bulk Edit</button>
@@ -301,23 +305,23 @@ export default function EditingLogPage() {
         }
       />
 
-      {uploadOpen && (
+      {canEdit && uploadOpen && (
         <div className="card-form">
           {!gridRows ? (
             <>
               <div className="section-title">Step 1 — Load Excel File</div>
               {parseError && <div className="alert alert-danger py-2">{parseError}</div>}
               <form onSubmit={handleParse} className="row g-2">
-                <div className="col-md-4">
+                <div className="col-md-6 col-xl-4">
                   <SearchableDropdown value={upForm.project} onChange={(v) => setUpForm((f) => ({ ...f, project: v }))} options={meta?.projects || []} placeholder="Project" />
                 </div>
-                <div className="col-md-4">
+                <div className="col-md-6 col-xl-4">
                   <SearchableDropdown value={upForm.client} onChange={(v) => setUpForm((f) => ({ ...f, client: v }))} options={meta?.clients || []} placeholder="Client" />
                 </div>
-                <div className="col-md-3">
+                <div className="col-md-9 col-xl-3">
                   <input type="file" className="form-control" accept=".xlsx,.xls,.xlsm" onChange={(e) => setFile(e.target.files?.[0])} />
                 </div>
-                <div className="col-md-1">
+                <div className="col-md-3 col-xl-1">
                   <button type="submit" className="btn btn-primary w-100">Load</button>
                 </div>
               </form>
@@ -359,7 +363,7 @@ export default function EditingLogPage() {
       {pairs.length > 0 && (
         <div className="selector-card">
           <div className="section-title"><i className="bi bi-diagram-3" /> Select Project &amp; Client</div>
-          <div className="d-flex flex-wrap align-items-center gap-2">
+          <div className="filter-even d-flex flex-wrap align-items-center gap-2">
             <select className="form-select" style={{ maxWidth: 220 }} value={selClient} onChange={(e) => { setSelClient(e.target.value); setSelProject(""); setPage(1); }}>
               <option value="">Select client…</option>
               {clients.map((c) => <option key={c} value={c}>{c}</option>)}
@@ -398,7 +402,7 @@ export default function EditingLogPage() {
             <StatPill num={listing?.stats?.erection_cnt ?? 0} label="Erection" color="#0f766e" />
           </div>
 
-          <div className="filter-bar d-flex flex-wrap gap-2">
+          <div className="filter-bar filter-even d-flex flex-wrap gap-2">
             <select className="form-select" style={{ maxWidth: 160 }} value={sheetType} onChange={(e) => { setSheetType(e.target.value); setPage(1); }}>
               <option value="">All types</option>
               <option value="Detail">Detail</option>
@@ -412,12 +416,12 @@ export default function EditingLogPage() {
             </select>
           </div>
 
-          <p className="text-muted small mb-1">
+          {canEdit && <p className="text-muted small mb-1">
             Click a cell in Detailed By/Checked By/Corrected By/QC Done/QC Cmt Updated then drag to select a range. Ctrl+D or Ctrl+Enter fills the selection down from its top row.
             {filling && <span className="ms-2"><i className="bi bi-arrow-repeat" /> Filling…</span>}
-          </p>
+          </p>}
           <div className="table-wrap theme-indigo" tabIndex={0} onKeyDown={handleFillKeyDown} style={{ outline: "none" }}>
-            <table className="table table-sm mb-0" style={{ userSelect: "none" }}>
+            <table className="table table-sm mb-0 log-table editing-log-table" style={{ userSelect: "none" }}>
               <thead>
                 <tr>
                   <th>#</th><th>Sheet Name</th><th>Type</th><th>Detailed By</th><th>Checked By</th><th>Corrected By</th>
@@ -439,7 +443,7 @@ export default function EditingLogPage() {
                         setEditingCell={setEditingCell}
                         onSave={saveCell}
                         doneField={`${field}_done`}
-                        onToggleDone={() => toggleDone(row, `${field}_done`)}
+                        onToggleDone={canEdit ? () => toggleDone(row, `${field}_done`) : undefined}
                         userNames={meta?.access_user_names}
                         isSelected={isFillSelected(i, c)}
                         onCellMouseDown={() => startFillSelect(i, c)}
@@ -469,7 +473,7 @@ export default function EditingLogPage() {
                       setEditingCell={setEditingCell}
                       onSave={saveCell}
                       doneField="qc_comment_done"
-                      onToggleDone={() => toggleDone(row, "qc_comment_done")}
+                      onToggleDone={canEdit ? () => toggleDone(row, "qc_comment_done") : undefined}
                       userNames={meta?.qaqc_admin_usernames}
                       isSelected={isFillSelected(i, 4)}
                       onCellMouseDown={() => startFillSelect(i, 4)}
@@ -481,7 +485,7 @@ export default function EditingLogPage() {
                       ) : row.remarks}
                     </td>
                     <td>
-                      <button className="btn btn-sm btn-outline-secondary" onClick={() => openEditRow(row)}><i className="bi bi-pencil" /></button>
+                      {canEdit && <button className="btn btn-sm btn-outline-secondary" onClick={() => openEditRow(row)}><i className="bi bi-pencil" /></button>}
                     </td>
                   </tr>
                 ))}
@@ -492,7 +496,7 @@ export default function EditingLogPage() {
 
           {listing?.pages > 1 && (
             <nav className="mt-2">
-              <ul className="pagination pagination-sm">
+              <ul className="pagination pagination-sm flex-wrap">
                 {Array.from({ length: listing.pages }, (_, i) => i + 1).map((p) => (
                   <li key={p} className={`page-item${p === page ? " active" : ""}`}>
                     <button className="page-link" onClick={() => setPage(p)}>{p}</button>
@@ -594,7 +598,7 @@ function EditableCell({ row, field, editingCell, setEditingCell, onSave, doneFie
       ) : (
         <span className="d-flex justify-content-between align-items-center">
           {row[field] || "—"}
-          <button type="button" className="btn btn-sm btn-link p-0 ms-1" title="Toggle done" onClick={onToggleDone}>
+          <button type="button" className="btn btn-sm btn-link p-0 ms-1" title={onToggleDone ? "Toggle done" : undefined} disabled={!onToggleDone} onClick={onToggleDone}>
             <i className={`bi ${row[doneField] === "1" ? "bi-check-circle-fill text-success" : "bi-circle text-muted"}`} />
           </button>
         </span>

@@ -62,6 +62,20 @@ export function useToggleField() {
   });
 }
 
+/** Sets a completed OFA / Reapproval's BFA Received Date (from the Linked OFA(s) picker). */
+export function useMarkBfaReceived() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, date }) => api.post(`/records/${id}/bfa-received`, { date }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["completed-log"] });
+      qc.invalidateQueries({ queryKey: ["reminders"] });
+      // Returned so the caller waits for the picker's refreshed list.
+      return qc.invalidateQueries({ queryKey: ["records"] });
+    },
+  });
+}
+
 export function useQaqcToggle() {
   const qc = useQueryClient();
   return useMutation({

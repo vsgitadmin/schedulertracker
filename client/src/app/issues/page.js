@@ -8,6 +8,7 @@ import { useIssues, useDeleteIssue } from "../../hooks/useIssues";
 import { useAuth } from "../../lib/AuthContext";
 import { useToast } from "../../lib/ToastContext";
 import { api, ApiError } from "../../lib/api";
+import { isReviewer } from "../../lib/roles";
 
 /**
  * "Issues" — every issue email a client sends gets logged here by the
@@ -58,6 +59,7 @@ export default function IssuesPage() {
   const deleteIssue = useDeleteIssue();
   const issues = data?.issues || [];
   const canDelete = ["admin", "management"].includes(user?.role);
+  const readOnly = isReviewer(user);
 
   const [modal, setModal] = useState(null); // null | { id } | { id: null } for new
   const [search, setSearch] = useState("");
@@ -116,9 +118,9 @@ export default function IssuesPage() {
             <button className="btn btn-sm btn-outline-secondary" onClick={() => refetch()} disabled={isFetching}>
               <i className={`bi bi-arrow-clockwise${isFetching ? " rem-spin" : ""}`} /> Refresh
             </button>
-            <button className="btn btn-sm btn-primary" onClick={() => setModal({ id: null })}>
+            {!readOnly && <button className="btn btn-sm btn-primary" onClick={() => setModal({ id: null })}>
               <i className="bi bi-plus-lg" /> Log Issue
-            </button>
+            </button>}
           </>
         }
       />
@@ -176,7 +178,7 @@ export default function IssuesPage() {
         </div>
       ) : !issues.length ? (
         <div className="rem-empty">
-          <i className="bi bi-inbox" /> No issues logged yet. Use <b>Log Issue</b> when a client emails about an issue.
+          <i className="bi bi-inbox" /> No issues logged yet.{!readOnly && <> Use <b>Log Issue</b> when a client emails about an issue.</>}
         </div>
       ) : !filtered.length ? (
         <div className="rem-empty">
@@ -228,8 +230,8 @@ export default function IssuesPage() {
                       </span>
                     </td>
                     <td className="text-end text-nowrap" onClick={(e) => e.stopPropagation()}>
-                      <button className="btn btn-sm btn-outline-primary" title="Open / edit" onClick={() => setModal({ id: i.id })}>
-                        <i className="bi bi-pencil-square" />
+                      <button className="btn btn-sm btn-outline-primary" title={readOnly ? "Open" : "Open / edit"} onClick={() => setModal({ id: i.id })}>
+                        <i className={`bi ${readOnly ? "bi-eye" : "bi-pencil-square"}`} />
                       </button>
                       {canDelete && (
                         <button className="btn btn-sm btn-outline-danger ms-1" title="Delete" onClick={() => onDelete(i)}>
@@ -250,6 +252,7 @@ export default function IssuesPage() {
         issue={openIssue}
         onClose={() => setModal(null)}
         user={user}
+        readOnly={readOnly}
         projectDetails={meta?.projectDetails || []}
       />
     </AppLayout>

@@ -5,6 +5,8 @@ const MongoStore = require("connect-mongo");
 const path = require("path");
 const env = require("./config/env");
 const requestLogger = require("./middleware/requestLogger");
+const clientGate = require("./middleware/clientGate");
+const reviewerGate = require("./middleware/reviewerGate");
 
 const authRoutes = require("./routes/auth");
 const recordsRoutes = require("./routes/records");
@@ -31,6 +33,10 @@ const projectBillingRoutes = require("./routes/projectBilling");
 const remindersRoutes = require("./routes/reminders");
 const targetsRoutes = require("./routes/targets");
 const dashboardRoutes = require("./routes/dashboard");
+const clientPortalRoutes = require("./routes/clientPortal");
+const departmentsRoutes = require("./routes/departments");
+const suggestionsRoutes = require("./routes/suggestions");
+const holidaysRoutes = require("./routes/holidays");
 
 const app = express();
 
@@ -68,6 +74,10 @@ app.use(
 );
 
 app.use(requestLogger);
+// Client-role sessions only get the auth and client-portal routes below.
+app.use("/api", clientGate);
+// Reviewer sessions can read what an admin can, and change nothing.
+app.use("/api", reviewerGate);
 
 // Static download: the SDS2/Tekla macro script linked from the Editing Log page.
 app.use("/static", express.static(path.join(__dirname, "..", "static")));
@@ -97,6 +107,10 @@ app.use("/api/project-billing", projectBillingRoutes);
 app.use("/api/reminders", remindersRoutes);
 app.use("/api/targets", targetsRoutes);
 app.use("/api/dashboard", dashboardRoutes);
+app.use("/api/client-portal", clientPortalRoutes);
+app.use("/api/departments", departmentsRoutes);
+app.use("/api/suggestions", suggestionsRoutes);
+app.use("/api/holidays", holidaysRoutes);
 
 app.get("/api/health", (req, res) => res.json({ ok: true }));
 

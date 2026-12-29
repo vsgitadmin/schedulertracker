@@ -3,7 +3,8 @@ const createSafeRouter = require("../utils/safeRouter");
 const { Record, Project, CompletedLog } = require("../models");
 const { nextSequence } = require("../models/Counter");
 const statusEngine = require("../services/statusEngine");
-const { loadRecords, rowToRecord, completedLogToRow } = require("../services/recordVisibility");
+const { loadRecords, rowToRecord } = require("../services/recordVisibility");
+const { listRecords } = require("../services/recordListing");
 const {
   getTeamsFromUsers,
   getAllowedTeamsForUser,
@@ -13,23 +14,33 @@ const {
   getAllTeamleadsInManagement,
 } = require("../services/userHelpers");
 const { writeLog, pushNotification, buildAddDetail, buildUpdateDetail, getUnseenCount } = require("../services/logging");
-const { archiveRecord, syncCompletedLog } = require("../services/completedLogArchiver");
+const { archiveRecord, syncCompletedLog, syncCompletedLogByIds } = require("../services/completedLogArchiver");
 const { refreshAmounts } = require("../services/billingAmounts");
-const { requireAuth, requireRole } = require("../middleware/auth");
+const { requireAuth, requireRole, viewerOf } = require("../middleware/auth");
 const upload = require("../middleware/upload");
 const { HOLD_IMAGES_DIR, saveUploadedFile, deleteHoldImage } = require("../utils/fileStorage");
-const { canEditInvoiceReleased, canUpdateRecords, canDeleteRecords } = require("../services/settingsService");
+const { canEditInvoiceReleased, canEditCompletedLog, canUpdateRecords, canDeleteRecords, getCustomTeams } = require("../services/settingsService");
 const { normalizePct, editedPct } = require("../utils/percentage");
 const { percentageLockError } = require("../services/billingLocks");
+const { stageCapError, replaceSubmission } = require("../services/stageCap");
 const { requiresBfa } = require("../utils/bfa");
+const { LINKABLE_TYPE_RE, FAB_TYPES, loadProjectOfas, parseLinkedOfaIds, resolveLinkedOfaIds, ofaLinkError } = require("../services/ofaLinks");
 
 const BILLABLE_ROLES = ["admin", "management", "team_lead"];
+// Roles that see the Add Record form (canEdit in RecordsDashboard.js).
+const ADD_RECORD_ROLES = ["admin", "management", "team_lead"];
 
-// Mirrors OFA_TYPES/FAB_TYPES in client/src/lib/projectLifecycle.js — which
+/** Merge team lists, de-duplicated case-insensitively, sorted. */
+function mergeTeams(...lists) {
+  const byLower = new Map();
+  for (const t of lists.flat()) if (t && !byLower.has(t.toLowerCase())) byLower.set(t.toLowerCase(), t);
+  return [...byLower.values()].sort((a, b) => a.localeCompare(b));
+}
+
+// With FAB_TYPES (services/ofaLinks.js), mirrors client/src/lib/projectLifecycle.js — which
 // group a submission_type falls into decides which manual project-level
 // signoff (ofaCompleted vs fabCompleted) a fresh submission invalidates.
 const OFA_TYPES = new Set(["OFA", "REAPPROVAL", "FOR REVIEW"]);
-const FAB_TYPES = new Set(["FAB", "FIELD USE", "REVISION"]);
 
 // A record's creator can edit it for this long after creation, even without
 // the Settings-page "update records" permission. Mirrored in
@@ -42,69 +53,12 @@ function withinOwnEditWindow(row) {
   return age >= 0 && age < OWN_EDIT_WINDOW_MS;
 }
 
+/** A submission on hold (status ON HOLD) can't be marked Invoice Released. */
+const HOLD_INVOICE_ERROR = "This submission is on hold, so it can't be invoiced. Release the hold first.";
+const isOnHold = (status) => String(status || "").trim().toUpperCase() === "ON HOLD";
+
 /** tentative_date arrives from FormData as "true"/"false" (or Yes/No). */
 const parseTentative = (v) => ["true", "yes", "1", "on"].includes(String(v ?? "").trim().toLowerCase());
-
-const OFA_TYPE_RE = /^\s*OFA\s*$/i;
-// Reasons a non-OFA submission may skip linking an OFA (Record.noOfaReason).
-const NO_OFA_REASONS = ["Direct FAB", "Old Project", "Other"];
-
-/** A valid no-OFA reason, or "" (always "" on an OFA submission itself). */
-function resolveNoOfaReason(raw, submissionType) {
-  if (OFA_TYPE_RE.test(submissionType || "")) return "";
-  const reason = String(raw || "").trim();
-  return NO_OFA_REASONS.includes(reason) ? reason : "";
-}
-
-/**
- * Every completed OFA submission on `project` — live Records plus Completed
- * Log entries that no longer have one — shaped by rowToRecord, oldest first.
- * Only a completed OFA can be linked from a follow-up submission. Deliberately
- * not role-scoped (unlike loadRecords): which OFA a follow-up submission
- * belongs to shouldn't depend on which team raised that OFA.
- */
-async function loadProjectOfas(project) {
-  if (!project) return [];
-  const live = await Record.find({ project, submissionType: OFA_TYPE_RE }).lean();
-  const archived = await CompletedLog.find({ project, submissionType: OFA_TYPE_RE, recordId: { $ne: null } }).lean();
-  let rows = live;
-  if (archived.length) {
-    const stillLive = new Set(
-      (await Record.find({ legacyId: { $in: archived.map((e) => e.recordId) } }).select("legacyId").lean()).map((r) => r.legacyId)
-    );
-    rows = [...live, ...archived.filter((e) => !stillLive.has(e.recordId)).map(completedLogToRow)];
-  }
-  rows.sort((a, b) => (a.subDate ? new Date(a.subDate).getTime() : 0) - (b.subDate ? new Date(b.subDate).getTime() : 0));
-  return rows.map(rowToRecord).filter((r) => r.tag.startsWith("completed")); // completed / completed_overdue
-}
-
-/** linked_ofa_ids arrives as a JSON array string (FormData), a comma list, or
- * an array (an existing record's stored value) — normalized to unique ids. */
-function parseLinkedOfaIds(raw) {
-  let list = raw;
-  if (typeof raw === "string") {
-    const s = raw.trim();
-    if (!s) return [];
-    try {
-      list = s.startsWith("[") ? JSON.parse(s) : s.split(",");
-    } catch {
-      return [];
-    }
-  }
-  if (!Array.isArray(list)) return [];
-  const ids = list.map((v) => parseInt(String(v).trim(), 10)).filter((n) => Number.isInteger(n) && n > 0);
-  return [...new Set(ids)];
-}
-
-/** Keeps only ids that are actually OFAs of `project` (and not the record
- * itself); an OFA submission never links to another OFA. */
-async function resolveLinkedOfaIds(raw, project, submissionType, selfId = null) {
-  if (OFA_TYPE_RE.test(submissionType || "")) return [];
-  const ids = parseLinkedOfaIds(raw);
-  if (!ids.length) return [];
-  const allowed = new Set((await loadProjectOfas(project)).map((r) => Number(r.id)));
-  return ids.filter((id) => allowed.has(id) && id !== selfId);
-}
 
 const router = createSafeRouter();
 
@@ -121,18 +75,23 @@ router.get("/due-date", requireAuth, (req, res) => {
  * given, it's validated/restricted the same way the original did on POST.
  */
 router.get("/dashboard-config", requireAuth, async (req, res) => {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const requested = (req.query.teams || "")
     .split(",")
     .map((t) => t.trim())
     .filter(Boolean);
   const submitted = req.query.submitted === "1";
 
+  const customTeams = await getCustomTeams();
+
   if (role === "admin") {
-    const allTeams = await getTeamsFromUsers();
+    // Admin sees everything, so the Settings > Teams names also become filter
+    // pills — otherwise records filed under them would be filtered out.
+    const allTeams = mergeTeams(await getTeamsFromUsers(), customTeams);
     return res.json({
       selectableTeams: allTeams,
       selectedTeams: allTeams,
+      recordTeams: allTeams,
       hasCrossTeam: false,
       showTeamSelector: true,
       defaultTeam: "",
@@ -209,9 +168,14 @@ router.get("/dashboard-config", requireAuth, async (req, res) => {
     ((role === "qaqc" || role === "user" || role === "coordinator") && selectableTeams.length > 1);
   const defaultTeam = role === "team_lead" || role === "management" ? username : "";
 
+  // Team dropdown options in Add/Edit Record: the user's own teams plus the
+  // Settings > Teams names (only for roles that can add records).
+  const recordTeams = ADD_RECORD_ROLES.includes(role) ? mergeTeams(selectableTeams, customTeams) : selectableTeams;
+
   res.json({
     selectableTeams,
     selectedTeams,
+    recordTeams,
     hasCrossTeam: hasCrossTeamMgmt,
     showTeamSelector,
     defaultTeam,
@@ -224,38 +188,8 @@ router.get("/dashboard-config", requireAuth, async (req, res) => {
  * rendered HTML partial (the React table renders rows itself).
  */
 router.get("/", requireAuth, async (req, res) => {
-  const { username, role } = req.session;
-  const page = Math.max(1, parseInt(req.query.page || "1", 10));
-  const search = String(req.query.search || "").trim().toLowerCase();
+  const { username, role } = viewerOf(req);
   const teamsStr = String(req.query.teams || "");
-  const sortCol = String(req.query.sort || "");
-  const sortDir = String(req.query.dir || "asc");
-  const datesStr = String(req.query.dates || "");
-  const dateFrom = String(req.query.date_from || "").trim();
-  const dateTo = String(req.query.date_to || "").trim();
-  // Column filters from the dashboard's filter bar — each is a JSON array of
-  // accepted values (a row matches if it equals any of them; a bare string is
-  // still accepted as a one-value list). Status matches on the row's tag
-  // group, e.g. "completed" covers "completed_overdue" too; an empty list
-  // means "any".
-  const parseFilter = (raw) => {
-    const s = String(raw || "").trim();
-    if (!s) return [];
-    if (s.startsWith("[")) {
-      try {
-        const arr = JSON.parse(s);
-        if (Array.isArray(arr)) return arr.map((v) => String(v).trim()).filter(Boolean);
-      } catch {
-        /* fall through to treating it as a single value */
-      }
-    }
-    return [s];
-  };
-  const filters = Object.fromEntries(
-    ["project", "client", "type", "status", "steel_type", "qaqc", "billable", "invoice_released", "tentative"].map((k) => [k, parseFilter(req.query[`f_${k}`])])
-  );
-  const PAGE_SIZE = 100;
-
   const selectedTeams = teamsStr
     .split(",")
     .map((t) => t.trim())
@@ -275,84 +209,7 @@ router.get("/", requireAuth, async (req, res) => {
     records = await loadRecords(username, role, selectedTeams);
   }
 
-  if (datesStr) {
-    const today = statusEngine.todayUTC();
-    const iso = (d) => statusEngine.fmtDateOnlyISO(d);
-    const yest = new Date(today.getTime() - 86400000);
-    const tom = new Date(today.getTime() + 86400000);
-    const dateMap = { yesterday: iso(yest), today: iso(today), tomorrow: iso(tom) };
-    const targets = new Set(datesStr.split(",").filter((d) => dateMap[d]).map((d) => dateMap[d]));
-    if (targets.size) records = records.filter((r) => targets.has(r.sub_date_raw || ""));
-  }
-
-  // Custom date range on Sub Date — sub_date_raw is yyyy-MM-dd, so plain
-  // string comparison sorts the same as a date comparison would.
-  if (dateFrom) records = records.filter((r) => (r.sub_date_raw || "") >= dateFrom);
-  if (dateTo) records = records.filter((r) => (r.sub_date_raw || "") <= dateTo);
-
-  if (search) {
-    records = records.filter((r) =>
-      `${r.project} ${r.submission_name} ${r.client} ${r.team} ${r.status} ${r.remarks || ""} ${r.submission_type}`
-        .toLowerCase()
-        .includes(search)
-    );
-  }
-
-  // "No" also matches blank — new records leave QA Done/Invoice Released
-  // unset, and the toggles render blank the same as "No".
-  const yesNo = (v, want) => (want === "Yes" ? v === "Yes" : v !== "Yes");
-  // Keep a row if `match(row, value)` holds for any selected value of that filter.
-  const applyFilter = (list, match) => {
-    if (list.length) records = records.filter((r) => list.some((v) => match(r, v)));
-  };
-  applyFilter(filters.project, (r, v) => r.project === v);
-  applyFilter(filters.client, (r, v) => r.client === v);
-  applyFilter(filters.type, (r, v) => r.submission_type === v);
-  applyFilter(filters.status, (r, v) => r.tag.startsWith(v));
-  applyFilter(filters.steel_type, (r, v) => (v === "__none__" ? !r.steel_type : r.steel_type === v));
-  applyFilter(filters.qaqc, (r, v) => yesNo(r.qaqc, v));
-  applyFilter(filters.billable, (r, v) => yesNo(r.billable, v));
-  applyFilter(filters.invoice_released, (r, v) => yesNo(r.invoice_released, v));
-  applyFilter(filters.tentative, (r, v) => (v === "Yes") === !!r.tentative_date);
-
-  const sortKeys = {
-    project: (r) => r.project.toLowerCase(),
-    submission: (r) => r.submission_name.toLowerCase(),
-    client: (r) => r.client.toLowerCase(),
-    type: (r) => r.submission_type.toLowerCase(),
-    team: (r) => r.team.toLowerCase(),
-    sub_date: (r) => r.sub_date_raw || "",
-    due_date: (r) => r.due_date_raw || "",
-    tentative: (r) => (r.tentative_date ? 1 : 0),
-    remarks: (r) => (r.remarks || "").toLowerCase(),
-    status: (r) => r.status.toLowerCase(),
-    steel_type: (r) => (r.steel_type || "").toLowerCase(),
-    percentage: (r) => Number(r.percentage) || 0,
-    qaqc: (r) => (r.qaqc === "Yes" ? 1 : 0),
-    billable: (r) => (r.billable === "Yes" ? 1 : 0),
-    invoice_released: (r) => (r.invoice_released === "Yes" ? 1 : 0),
-  };
-  if (sortKeys[sortCol]) {
-    const keyFn = sortKeys[sortCol];
-    records.sort((a, b) => (keyFn(a) < keyFn(b) ? -1 : keyFn(a) > keyFn(b) ? 1 : 0));
-    if (sortDir === "desc") records.reverse();
-  } else {
-    const rank = (tag) => (tag === "hold" ? 0 : tag.startsWith("completed") ? 2 : 1);
-    records.sort((a, b) => {
-      const ra = rank(a.tag),
-        rb = rank(b.tag);
-      if (ra !== rb) return ra - rb;
-      return (a.sub_date_raw || "") < (b.sub_date_raw || "") ? -1 : (a.sub_date_raw || "") > (b.sub_date_raw || "") ? 1 : 0;
-    });
-  }
-
-  const total = records.length;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const pageClamped = Math.min(page, totalPages);
-  const start = (pageClamped - 1) * PAGE_SIZE;
-  const pageRecords = records.slice(start, start + PAGE_SIZE).map((r, i) => ({ ...r, row_number: start + i + 1 }));
-
-  res.json({ records: pageRecords, total, page: pageClamped, pages: totalPages, page_size: PAGE_SIZE });
+  res.json(listRecords(records, req.query));
 });
 
 /** POST /api/records — add a new record (multipart, may include onhold_file). */
@@ -388,9 +245,12 @@ router.post("/", requireAuth, upload.single("onhold_file"), async (req, res) => 
       return res.status(403).json({ ok: false, error: "This project is Completed — only an admin can reopen it to add records." });
     }
 
-    const subDate = subDateRaw ? statusEngine.parseDate(subDateRaw) : null;
+    // A tentative record has no fixed dates yet: it's saved without any, so its
+    // status is NO DUE DATE rather than counting down to an estimate.
+    const tentativeDate = parseTentative(b.tentative_date);
+    const subDate = !tentativeDate && subDateRaw ? statusEngine.parseDate(subDateRaw) : null;
     const dueDateRaw = (b.due_date || "").trim();
-    const dueDate = dueDateRaw ? statusEngine.parseDate(dueDateRaw) : statusEngine.dueFromSub(subDate);
+    const dueDate = tentativeDate ? null : dueDateRaw ? statusEngine.parseDate(dueDateRaw) : statusEngine.dueFromSub(subDate);
 
     let status, completedAt;
     if (statusOverride === "COMPLETED") {
@@ -404,7 +264,11 @@ router.post("/", requireAuth, upload.single("onhold_file"), async (req, res) => 
       completedAt = null;
     }
 
-    const createdBy = role === "admin" || role === "management" ? team : user;
+    // Admin/management file a record "as" the team lead they pick. A
+    // Settings > Teams name isn't a user, so the record stays owned by the
+    // creator — that keeps it visible to them (visibility goes by team/createdBy).
+    const isCustomTeam = (await getCustomTeams()).some((t) => t.toLowerCase() === team.toLowerCase());
+    const createdBy = (role === "admin" || role === "management") && !isCustomTeam ? team : user;
     const legacyId = await nextSequence("recordId");
 
     // Billable defaults to "No" and Invoice Released defaults to empty on a
@@ -419,19 +283,26 @@ router.post("/", requireAuth, upload.single("onhold_file"), async (req, res) => 
     if (["Yes", "No", ""].includes(b.invoice_released) && (await canEditInvoiceReleased(req.session.userId, role))) {
       invoiceReleased = b.invoice_released;
     }
+    if (invoiceReleased === "Yes" && isOnHold(status)) {
+      return res.status(400).json({ ok: false, error: HOLD_INVOICE_ERROR });
+    }
 
     let percentage = 0;
     if (b.percentage !== undefined && b.percentage !== "") {
       const pct = Number(b.percentage);
       if (Number.isFinite(pct)) percentage = normalizePct(pct);
     }
-    // A new non-OFA submission must follow up on at least one completed OFA,
-    // unless a no-OFA reason (Direct FAB / Old Project / Other) is given.
+    // A new non-OFA submission must follow up on at least one completed OFA or Reapproval,
+    // unless its date is tentative. A FAB can only link ones whose BFA is received.
     const linkedOfaIds = await resolveLinkedOfaIds(b.linked_ofa_ids, project, submissionType);
-    const noOfaReason = resolveNoOfaReason(b.no_ofa_reason, submissionType);
-    if (!OFA_TYPE_RE.test(submissionType) && !noOfaReason && !linkedOfaIds.length) {
-      return res.status(400).json({ ok: false, error: "Link at least one completed OFA of this project." });
-    }
+    const linkError = await ofaLinkError({
+      project, submissionType, tentativeDate, requestedIds: parseLinkedOfaIds(b.linked_ofa_ids), linkedOfaIds,
+    });
+    if (linkError) return res.status(400).json({ ok: false, error: linkError });
+    // The project's IFA / IFC submissions can't add up to more than 100%.
+    const ownRow = { submissionType, steelType, percentage };
+    const capError = await stageCapError(project, (rows) => [...rows, ownRow], ownRow);
+    if (capError) return res.status(400).json({ ok: false, error: capError });
 
     const record = await Record.create({
       legacyId,
@@ -443,7 +314,7 @@ router.post("/", requireAuth, upload.single("onhold_file"), async (req, res) => 
       team,
       subDate,
       dueDate,
-      tentativeDate: parseTentative(b.tentative_date),
+      tentativeDate,
       remarks,
       status,
       createdAt: new Date(),
@@ -458,7 +329,6 @@ router.post("/", requireAuth, upload.single("onhold_file"), async (req, res) => 
       typeCompleted: statusOverride === "COMPLETED",
       typeCompletedAt: statusOverride === "COMPLETED" ? completedAt : null,
       linkedOfaIds,
-      noOfaReason,
     });
 
     if (statusOverride === "ON HOLD") {
@@ -544,12 +414,21 @@ router.put("/:id", requireAuth, upload.single("onhold_file"), async (req, res) =
       return res.status(400).json({ ok: false, error: "Please fill all required fields." });
     }
 
-    const subDate = subDateRaw ? statusEngine.parseDate(subDateRaw) : null;
-    const dueDate = dueDateRaw ? statusEngine.parseDate(dueDateRaw) : statusEngine.dueFromSub(subDate);
-
     const existing = await Record.findOne({ legacyId: recordId });
     if (!existing) return res.status(404).json({ ok: false, error: "Record not found." });
+
+    // Tentative (as sent, or as stored when this form doesn't send it): no dates — see POST.
+    const tentativeDate = b.tentative_date !== undefined ? parseTentative(b.tentative_date) : !!existing.tentativeDate;
+    const subDate = !tentativeDate && subDateRaw ? statusEngine.parseDate(subDateRaw) : null;
+    const dueDate = tentativeDate ? null : dueDateRaw ? statusEngine.parseDate(dueDateRaw) : statusEngine.dueFromSub(subDate);
     const before = existing.toObject();
+
+    // Reopening: a COMPLETED record saved with any override other than
+    // COMPLETED goes back to a live, date-computed status. Admin only.
+    const reopening = (existing.status || "").toUpperCase().startsWith("COMPLETED") && statusOverride !== "COMPLETED";
+    if (reopening && role !== "admin") {
+      return res.status(403).json({ ok: false, error: "This record is Completed — only an admin can reopen it." });
+    }
 
     let status, completedAt;
     if (statusOverride === "COMPLETED") {
@@ -582,8 +461,7 @@ router.put("/:id", requireAuth, upload.single("onhold_file"), async (req, res) =
     existing.team = team;
     existing.subDate = subDate;
     existing.dueDate = dueDate;
-    // Like steel_type, only touch it when the form sent it.
-    if (b.tentative_date !== undefined) existing.tentativeDate = parseTentative(b.tentative_date);
+    existing.tentativeDate = tentativeDate;
     existing.remarks = remarks;
     // Like steel_type, only touch it when the form sent it.
     if (b.transmittal_number !== undefined) existing.transmittalNumber = String(b.transmittal_number || "").trim();
@@ -597,10 +475,15 @@ router.put("/:id", requireAuth, upload.single("onhold_file"), async (req, res) =
       submissionType,
       existing.legacyId
     );
-    existing.noOfaReason = resolveNoOfaReason(
-      b.no_ofa_reason !== undefined ? b.no_ofa_reason : existing.noOfaReason,
-      submissionType
-    );
+    const linkError = await ofaLinkError({
+      project,
+      submissionType,
+      tentativeDate,
+      requestedIds: parseLinkedOfaIds(b.linked_ofa_ids !== undefined ? b.linked_ofa_ids : before.linkedOfaIds),
+      linkedOfaIds: existing.linkedOfaIds.map(Number),
+      before,
+    });
+    if (linkError) return res.status(400).json({ ok: false, error: linkError });
 
     // Completing a submission's status here also marks the Project
     // Lifecycle widget's "type" stage done, so the two can't drift out of
@@ -610,6 +493,10 @@ router.put("/:id", requireAuth, upload.single("onhold_file"), async (req, res) =
     if (statusOverride === "COMPLETED" && !existing.typeCompleted) {
       existing.typeCompleted = true;
       existing.typeCompletedAt = completedAt;
+    } else if (reopening) {
+      // ...and reopening undoes it, so the lifecycle widget doesn't show a done stage.
+      existing.typeCompleted = false;
+      existing.typeCompletedAt = null;
     }
 
     // BFA receipt date only applies to a completed OFA / Revision / Reapproval
@@ -631,6 +518,10 @@ router.put("/:id", requireAuth, upload.single("onhold_file"), async (req, res) =
     // Submission locked on the Percentage & Amount page: no percentage change, for any role.
     const pctLockError = percentageLockError(before, existing.percentage);
     if (pctLockError) return res.status(403).json({ ok: false, error: pctLockError });
+    // The project's IFA / IFC submissions can't add up to more than 100% (percentage, type or project changed).
+    const ownRow = { recordId: existing.legacyId, submissionType: existing.submissionType, steelType: existing.steelType, percentage: existing.percentage || 0 };
+    const capError = await stageCapError(existing.project, replaceSubmission(existing.legacyId, ownRow), ownRow);
+    if (capError) return res.status(400).json({ ok: false, error: capError });
 
     // Same idea for Billable (admin/management/team_lead) and Invoice Released
     // (admin, or whoever's on the configured editors list) — authoritative
@@ -639,6 +530,11 @@ router.put("/:id", requireAuth, upload.single("onhold_file"), async (req, res) =
       existing.billable = b.billable;
     }
     if (["Yes", "No", ""].includes(b.invoice_released) && (await canEditInvoiceReleased(req.session.userId, role))) {
+      // Turning it on while the submission is (or is being put) on hold isn't allowed;
+      // one already invoiced before this rule keeps its value.
+      if (b.invoice_released === "Yes" && before.invoiceReleased !== "Yes" && isOnHold(status)) {
+        return res.status(400).json({ ok: false, error: HOLD_INVOICE_ERROR });
+      }
       existing.invoiceReleased = b.invoice_released;
     }
 
@@ -654,11 +550,19 @@ router.put("/:id", requireAuth, upload.single("onhold_file"), async (req, res) =
     }
 
     await existing.save();
-    // Already-completed submissions keep a CompletedLog snapshot — carry this edit into it.
-    await syncCompletedLog(existing.toObject());
+    if (reopening) {
+      // Reopened: drop its CompletedLog snapshot so it isn't shown as completed on
+      // the Completed Log page or counted twice on Project Billing (as a completed
+      // entry and as an upcoming live record). Every field it shares with the
+      // Record lives on the Record too, so completing it again rebuilds the entry.
+      await CompletedLog.deleteMany({ recordId: existing.legacyId });
+    } else {
+      // Already-completed submissions keep a CompletedLog snapshot — carry this edit into it.
+      await syncCompletedLog(existing.toObject());
+    }
 
     const after = { project, submission_name: submissionName, status, remarks };
-    writeLog("UPDATE", `ID=${recordId} '${project}' status=${status}`, user);
+    writeLog("UPDATE", `ID=${recordId} '${project}' status=${status}${reopening ? " (reopened from COMPLETED)" : ""}`, user);
     pushNotification("UPDATE", buildUpdateDetail(recordId, before, after), user);
 
     if (statusOverride === "COMPLETED") {
@@ -722,6 +626,10 @@ router.post("/:id/toggle-field", requireAuth, async (req, res) => {
       return res.status(403).json({ ok: false, error: "Not allowed." });
     }
     dbField = "invoiceReleased";
+    if (value === "Yes") {
+      const row = await Record.findOne({ legacyId: req.params.id }).select("status").lean();
+      if (row && isOnHold(row.status)) return res.status(400).json({ ok: false, error: HOLD_INVOICE_ERROR });
+    }
   } else {
     const entry = TOGGLE_FIELDS[field];
     if (!entry) return res.status(400).json({ ok: false, error: "Invalid field" });
@@ -743,6 +651,7 @@ router.post("/:id/toggle-field", requireAuth, async (req, res) => {
   try {
     const r = await Record.findOneAndUpdate({ legacyId: req.params.id }, { [dbField]: value });
     if (!r) return res.status(404).json({ ok: false, error: "Record not found" });
+    await syncCompletedLogByIds([r.legacyId]);
     writeLog("FIELD-UPDATE", `ID=${req.params.id} ${field}='${value}'`, req.session.username);
     res.json({ ok: true, value });
   } catch (e) {
@@ -759,6 +668,7 @@ router.post("/:id/qaqc", requireRole("admin", "qaqc"), async (req, res) => {
   try {
     const r = await Record.findOneAndUpdate({ legacyId: req.params.id }, { qaqc: value });
     if (!r) return res.status(404).json({ ok: false, error: "Record not found" });
+    await syncCompletedLogByIds([r.legacyId]);
     writeLog("QAQC-UPDATE", `ID=${req.params.id} QAQC='${value}'`, req.session.username);
     res.json({ ok: true, qaqc: value });
   } catch (e) {
@@ -797,12 +707,12 @@ router.post("/:id/type-complete", requireRole("admin", "management"), async (req
  * grace period (see loadRecords' includeAllCompleted) — that cutoff exists to
  * declutter the main dashboard, not to hide history on a project's own page. */
 router.get("/by-project", requireAuth, async (req, res) => {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const project = String(req.query.project || "");
   const records = (await loadRecords(username, role, null, { includeAllCompleted: true, archivedProject: project })).filter(
     (r) => r.project === project
   );
-  res.json({ records, unseen_notif: role === "admin" || role === "management" ? await getUnseenCount(username) : 0 });
+  res.json({ records, unseen_notif: role === "admin" || role === "management" ? await getUnseenCount(username, role) : 0 });
 });
 
 /** GET /api/records/ofa-options?project=X — the project's OFA submissions, for
@@ -813,11 +723,48 @@ router.get("/ofa-options", requireAuth, async (req, res) => {
   res.json({ options: await loadProjectOfas(project) });
 });
 
+/** POST /api/records/:id/bfa-received { date: "YYYY-MM-DD" } — sets the BFA Received Date of
+ * a completed OFA / Reapproval, from the "Linked OFA(s)" picker. Whoever can add records may
+ * fill in a blank date (they need it to link the OFA); changing one takes the permission to
+ * edit it: PUT /:id for a live record, PUT /completed-log/:id for one only in the Completed Log. */
+router.post("/:id/bfa-received", requireAuth, async (req, res) => {
+  const id = Number(req.params.id);
+  const date = statusEngine.parseDate(String(req.body.date || "").trim());
+  if (!date) return res.status(400).json({ ok: false, error: "Enter a valid BFA received date." });
+  try {
+    const { userId, role, username } = req.session;
+    const live = Number.isInteger(id) ? await Record.findOne({ legacyId: id }) : null;
+    const target = live || (Number.isInteger(id) ? await CompletedLog.findOne({ recordId: id }) : null);
+    if (!target) return res.status(404).json({ ok: false, error: "Record not found." });
+    const canFillBlank = !target.bfaReceivedDate && ADD_RECORD_ROLES.includes(role);
+    const allowed =
+      canFillBlank ||
+      (live ? (await canUpdateRecords(userId, role)) || withinOwnEditWindow(live) : await canEditCompletedLog(userId, role));
+    if (!allowed) return res.status(403).json({ ok: false, error: "You don't have permission to mark this BFA as received." });
+    // Every Completed Log entry is completed; a live record has to be.
+    const completed = !live || String(live.status || "").toUpperCase().startsWith("COMPLETED");
+    if (!completed || !LINKABLE_TYPE_RE.test(target.submissionType || "")) {
+      return res.status(400).json({ ok: false, error: "BFA can only be marked received on a completed OFA or Reapproval." });
+    }
+    if (live) {
+      await Record.updateOne({ legacyId: id }, { $set: { bfaReceivedDate: date } });
+      await syncCompletedLogByIds([id]);
+    } else {
+      await CompletedLog.updateMany({ recordId: id }, { $set: { bfaReceivedDate: date } });
+    }
+    const iso = statusEngine.fmtDateOnlyISO(date);
+    writeLog("BFA-RECEIVED", `ID=${id} '${target.project}'/'${target.submissionName}' bfa_received=${iso}`, username);
+    res.json({ ok: true, message: `BFA marked received on #${id}.`, bfa_received_date: iso });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
 /** GET /api/records/:id/linked — the OFA(s) this submission follows up on,
  * and (for an OFA) the submissions that link back to it. Same visibility
  * check as GET /:id for the record itself. */
 router.get("/:id/linked", requireAuth, async (req, res) => {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const record = (await loadRecords(username, role)).find((r) => r.id === String(req.params.id));
   if (!record) return res.status(404).json({ ok: false, error: "Record not found." });
   const wanted = new Set(record.linked_ofa_ids);
@@ -828,10 +775,10 @@ router.get("/:id/linked", requireAuth, async (req, res) => {
 
 /** GET /api/records/by-client?client=X — role-scoped drill-down listing. */
 router.get("/by-client", requireAuth, async (req, res) => {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const client = String(req.query.client || "");
   const records = (await loadRecords(username, role)).filter((r) => r.client === client);
-  res.json({ records, unseen_notif: role === "admin" || role === "management" ? await getUnseenCount(username) : 0 });
+  res.json({ records, unseen_notif: role === "admin" || role === "management" ? await getUnseenCount(username, role) : 0 });
 });
 
 /**
@@ -842,7 +789,7 @@ router.get("/by-client", requireAuth, async (req, res) => {
  * of the whole set.
  */
 router.get("/:id", requireAuth, async (req, res) => {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const records = await loadRecords(username, role);
   const record = records.find((r) => r.id === String(req.params.id));
   if (!record) return res.status(404).json({ ok: false, error: "Record not found." });

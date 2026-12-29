@@ -1,12 +1,14 @@
 const express = require("express");
 const createSafeRouter = require("../utils/safeRouter");
 const { Notification } = require("../models");
-const { requireRole } = require("../middleware/auth");
-const { markSeenForUser, markAllSeenForUser, getUnseenCount } = require("../services/logging");
+const { requireRole, viewerOf } = require("../middleware/auth");
+const { markSeenForUser, markAllSeenForUser, getUnseenCount, visibleToRole } = require("../services/logging");
 
 const router = createSafeRouter();
 
-const ACTION_LABELS = { ADD: "New Record Added", UPDATE: "Record Updated", COMPLETED: "Record Completed", DELETE: "Record Deleted" };
+const ACTION_LABELS = { ADD: "New Record Added", UPDATE: "Record Updated", COMPLETED: "Record Completed", DELETE: "Record Deleted", "RFI RESPONSE": "Client Responded to RFI", "RFI EMAIL APPROVAL": "RFI Email Awaiting Approval", "NEW SUGGESTION": "New Client Suggestion / Requirement" };
+// Where a notification of this action opens (the bell's browser pop-up); default /notifications.
+const ACTION_HREF = { "NEW SUGGESTION": "/suggestions", "RFI EMAIL APPROVAL": "/reminders?list=email_approval" };
 
 /** Splits the pipe-delimited detail string into plain k=v fields and 'field: old→new' change entries. */
 function parseDetail(detail) {
@@ -28,7 +30,7 @@ router.get("/", requireRole("admin", "management"), async (req, res) => {
   const username = req.session.username;
   await markAllSeenForUser(username);
 
-  const rows = await Notification.find({}).sort({ ts: -1 }).limit(500).lean();
+  const rows = await Notification.find(visibleToRole(viewerOf(req).role)).sort({ ts: -1 }).limit(500).lean();
   const entries = rows.map((r) => {
     const actionKey = (r.action || "").toUpperCase();
     const { fields, changes } = parseDetail(r.detail);
@@ -56,13 +58,13 @@ router.post("/mark-seen", requireRole("admin", "management"), async (req, res) =
 
 /** GET /api/notifications/unseen-count — poll endpoint for the navbar bell (5-min interval on the client). */
 router.get("/unseen-count", async (req, res) => {
-  const { username, role } = req.session || {};
+  const { username, role } = viewerOf(req);
   if (!username || !["admin", "management"].includes(role)) {
     return res.json({ count: 0, latest: [] });
   }
   try {
-    const count = await getUnseenCount(username);
-    const recent = await Notification.find({}).sort({ ts: -1 }).limit(20).lean();
+    const count = await getUnseenCount(username, role);
+    const recent = await Notification.find(visibleToRole(role)).sort({ ts: -1 }).limit(20).lean();
     const latest = [];
     for (const r of recent) {
       if ((r.seenBy || []).includes(username)) continue;
@@ -71,8 +73,11 @@ router.get("/unseen-count", async (req, res) => {
       latest.push({
         id: r._id,
         title: ACTION_LABELS[actionKey] || r.action,
-        body: fields.project ? `${fields.project} / ${fields.submission || ""}`.trim() : r.detail,
+        body: fields.title
+          ? `${fields.client ? `${fields.client}: ` : ""}${fields.title}`
+          : fields.project ? `${fields.project} / ${fields.submission || fields.rfi || ""}`.trim() : r.detail,
         user: r.byUser,
+        href: ACTION_HREF[actionKey] || "/notifications",
       });
       if (latest.length >= 5) break;
     }

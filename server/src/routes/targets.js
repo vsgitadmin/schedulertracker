@@ -1,10 +1,10 @@
 const createSafeRouter = require("../utils/safeRouter");
 const { User, MonthlyTarget, Record, CompletedLog, Project, ChangeOrder } = require("../models");
-const { requireRole } = require("../middleware/auth");
+const { requireRole, viewerOf } = require("../middleware/auth");
 const { writeLog } = require("../services/logging");
 const { getChangeOrderApprovers, getAllTeamleadsInManagement, getTeamsFromUsers } = require("../services/userHelpers");
 const { teamMatch, completedLogToRow } = require("../services/recordVisibility");
-const { computeStatus } = require("../services/statusEngine");
+const { rowStatus } = require("../services/statusEngine");
 const { BILLING_STAGES, isChangeOrderSteelType } = require("../utils/billingStages");
 const { displayPct } = require("../utils/percentage");
 
@@ -57,7 +57,7 @@ function submissionRow(row, projects) {
   const stage = isCo ? null : stageOfType(row.submissionType);
   const project = projects.get(row.project);
   const stageAmount = stage === "ifa" ? project?.ifaAmount : project?.ifcAmount;
-  const { status, tag } = computeStatus(row.dueDate, row.status);
+  const { status, tag } = rowStatus(row);
   return {
     id: String(row._id),
     project: row.project || "",
@@ -321,7 +321,8 @@ async function visibleTargetUsers(username, role) {
  * management users and team leads only themselves and those under them
  * (visibleTargetUsers). Each is measured as on the Target report:
  * `completed_value` is what the work it covers (peopleOf) completed out of the
- * submissions dated in the span, `added_value` all of them.
+ * submissions dated in the span, `added_value` all of them;
+ * `tentative_submissions` / `tentative_value` the ones marked Tentative Date.
  */
 router.get("/summary", requireRole(...TARGET_ROLES), async (req, res) => {
   const fromMonth = String(req.query.from || req.query.month || "");
@@ -340,7 +341,7 @@ router.get("/summary", requireRole(...TARGET_ROLES), async (req, res) => {
   const [allUsers, targets, visible] = await Promise.all([
     User.find({ role: { $in: TARGET_ROLES } }).select("username role allowedTeams").lean(),
     MonthlyTarget.find({ month: { $gte: fromMonth, $lte: toMonth } }).lean(),
-    visibleTargetUsers(req.session.username, req.session.role),
+    visibleTargetUsers(req.session.username, viewerOf(req).role),
   ]);
   const users = visible ? allUsers.filter((u) => visible.has(u.username)) : allUsers;
   const order = ["admin", "management", "team_lead"];
@@ -362,7 +363,7 @@ router.get("/summary", requireRole(...TARGET_ROLES), async (req, res) => {
     for (const row of rows) {
       const owner = ownerOf(row.team);
       const sub = submissionRow(row, projects);
-      const sums = byOwner.get(owner) || { added: 0, completed: 0, count: 0, days: new Map() };
+      const sums = byOwner.get(owner) || { added: 0, completed: 0, count: 0, tentative: 0, tentativeCount: 0, days: new Map() };
       const day = sums.days.get(row.rangeDay) || { completed: 0, added: 0 };
       sums.added += sub.value || 0;
       day.added += sub.value || 0;
@@ -371,6 +372,11 @@ router.get("/summary", requireRole(...TARGET_ROLES), async (req, res) => {
         day.completed += sub.value || 0;
       }
       sums.count++;
+      // "Tentative Date" submissions: their dates are only an estimate.
+      if (row.tentativeDate) {
+        sums.tentative += sub.value || 0;
+        sums.tentativeCount++;
+      }
       sums.days.set(row.rangeDay, day);
       byOwner.set(owner, sums);
     }
@@ -422,6 +428,9 @@ router.get("/summary", requireRole(...TARGET_ROLES), async (req, res) => {
         completed_value: roundCents(sums.reduce((s, x) => s + x.completed, 0)),
         added_value: roundCents(sums.reduce((s, x) => s + x.added, 0)),
         submissions: sums.reduce((s, x) => s + x.count, 0),
+        // Of those, the ones marked "Tentative Date" (count and value).
+        tentative_submissions: sums.reduce((s, x) => s + x.tentativeCount, 0),
+        tentative_value: roundCents(sums.reduce((s, x) => s + x.tentative, 0)),
         // For the person's detail chart: target and bonus per month, and the
         // completed / added value per day (only days with submissions).
         monthly: monthlyOf(user.username, links),

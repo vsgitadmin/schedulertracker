@@ -7,6 +7,8 @@ const { clearBfaOnOtherTypes } = require("./services/bfaCleanup");
 const { recomputeAmounts } = require("./services/billingAmounts");
 const { recomputeCoTotals } = require("./services/coTotals");
 const { syncReleasedCos, syncInvoicedCos } = require("./services/changeOrderRelease");
+const { renameRestrictedHolidays } = require("./services/holidayTypeRename");
+const { dropUniqueHolidayDateIndex } = require("./services/holidayDateIndex");
 
 // Defense-in-depth: every route is wrapped in asyncHandler (see middleware/asyncHandler.js)
 // so request errors are handled per-request via Express's error middleware. These are a
@@ -24,6 +26,14 @@ async function main() {
   // One-time data fix that's safe to repeat: old submissions of a type that
   // doesn't get a BFA lose their BFA Received Date. A failure is logged, not fatal.
   await clearBfaOnOtherTypes().catch((e) => console.error("[BFA CLEANUP] Failed:", e.message));
+  // More than one holiday can share a date: drop the old one-per-date index.
+  await dropUniqueHolidayDateIndex()
+    .then((dropped) => dropped && console.log("[HOLIDAY INDEX] Dropped the one-holiday-per-date index."))
+    .catch((e) => console.error("[HOLIDAY INDEX] Failed:", e.message));
+  // Holidays saved as "Restricted Holiday" → "Flexible Holiday" (the type was renamed).
+  await renameRestrictedHolidays()
+    .then((n) => n && console.log(`[HOLIDAY TYPE] Renamed ${n} holiday(s) to Flexible Holiday.`))
+    .catch((e) => console.error("[HOLIDAY TYPE] Failed:", e.message));
   // CO Total now includes the PE S&S calc fee — repair totals saved before that.
   await recomputeCoTotals()
     .then((n) => n && console.log(`[CO TOTALS] Updated ${n} change order(s).`))

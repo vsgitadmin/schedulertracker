@@ -1,4 +1,7 @@
 "use client";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../lib/api";
+import SearchableDropdown from "./SearchableDropdown";
 
 const MONTHS = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12"];
 const DAYS = Array.from({ length: 31 }, (_, i) => String(i + 1).padStart(2, "0"));
@@ -11,9 +14,32 @@ const DAYS = Array.from({ length: 31 }, (_, i) => String(i + 1).padStart(2, "0")
  */
 export default function UserRoleFields({ form, setForm, teamLeadAndMgmtUsernames }) {
   const set = (patch) => setForm((f) => ({ ...f, ...patch }));
+  const isClient = form.role === "client";
+  const { data: masterLists } = useQuery({ queryKey: ["projects"], queryFn: () => api.get("/projects"), enabled: isClient });
+  const { data: deptData } = useQuery({ queryKey: ["departments"], queryFn: () => api.get("/departments"), enabled: !isClient });
+  const departments = (deptData?.departments || []).filter((d) => d.kind !== "zonal");
+  const zonalTeams = (deptData?.departments || []).filter((d) => d.kind === "zonal");
+  // Each department may be linked to one zonal team (Departments page); `linked_id` is that team.
+  const linkedTeamOf = (deptId) => departments.find((d) => d._id === deptId)?.linked_id || "";
+
+  // Choosing a department fills in its linked zonal team. If the new department has none, the
+  // zonal team is cleared only when it was the old department's linked one (a manual pick stays).
+  function selectDepartment(deptId) {
+    setForm((f) => {
+      const linked = linkedTeamOf(deptId);
+      const wasAuto = f.zonal_team_id && f.zonal_team_id === linkedTeamOf(f.department_id);
+      return { ...f, department_id: deptId, zonal_team_id: linked || (wasAuto ? "" : f.zonal_team_id) };
+    });
+  }
 
   return (
     <>
+      <div className="mb-2">
+        <label className="form-label">Email (optional)</label>
+        <input type="email" className="form-control" placeholder="name@example.com" value={form.email || ""} onChange={(e) => set({ email: e.target.value })} />
+        <div className="small text-muted mt-1">Login details are sent here when the user is added or their password is changed.</div>
+      </div>
+
       <div className="mb-2">
         <label className="form-label">Role</label>
         <select className="form-select" value={form.role} onChange={(e) => set({ role: e.target.value })}>
@@ -23,9 +49,55 @@ export default function UserRoleFields({ form, setForm, teamLeadAndMgmtUsernames
           <option value="qaqc">QAQC</option>
           <option value="user">User</option>
           <option value="coordinator">Coordinator</option>
+          <option value="client">Client</option>
+          <option value="reviewer">Reviewer</option>
           <option value="admin">Admin</option>
         </select>
+        {form.role === "reviewer" && (
+          <div className="small text-muted mt-1">Sees the pages an admin does, view only, except Settings, Users, Bulk Upload, Percentage &amp; Amount, Target and the logs. Can download Reports and Weekly Status, nothing else.</div>
+        )}
       </div>
+
+      {!isClient && (
+        <div className="mb-2">
+          <label className="form-label">Department</label>
+          <select className="form-select" value={form.department_id || ""} onChange={(e) => selectDepartment(e.target.value)}>
+            <option value="">— None —</option>
+            {departments.map((d) => (
+              <option key={d._id} value={d._id}>{d.name}</option>
+            ))}
+          </select>
+          {deptData && !departments.length && (
+            <div className="small text-muted mt-1">
+              No departments yet — <a href="/departments">add one</a>.
+            </div>
+          )}
+        </div>
+      )}
+
+      {!isClient && (
+        <div className="mb-2">
+          <label className="form-label">Zonal Team</label>
+          <select className="form-select" value={form.zonal_team_id || ""} onChange={(e) => set({ zonal_team_id: e.target.value })}>
+            <option value="">— None —</option>
+            {zonalTeams.map((d) => (
+              <option key={d._id} value={d._id}>{d.name}</option>
+            ))}
+          </select>
+          <div className="small text-muted mt-1">
+            Filled in from the department&apos;s linked zonal team; you can still change it. A Zonal Holiday for this team marks this user&apos;s submissions as &quot;team on leave&quot;.
+            {deptData && !zonalTeams.length && <> No zonal teams yet — <a href="/departments">create one</a>.</>}
+          </div>
+        </div>
+      )}
+
+      {isClient && (
+        <div className="mb-2 border rounded p-2">
+          <div className="fw-semibold mb-1">Linked Client</div>
+          <div className="small text-muted mb-1">This login sees only this client&apos;s projects, and can answer the RFIs sent to them.</div>
+          <SearchableDropdown strict value={form.client_name || ""} onChange={(v) => set({ client_name: v })} options={masterLists?.clients || []} placeholder="Search client…" />
+        </div>
+      )}
 
       {form.role === "management" && (
         <div className="mb-2 border rounded p-2">
@@ -116,7 +188,7 @@ export default function UserRoleFields({ form, setForm, teamLeadAndMgmtUsernames
         </div>
       )}
 
-      <div className="row g-2 mb-2">
+      {!isClient && <div className="row g-2 mb-2">
         <div className="col">
           <label className="form-label">Birthday Month</label>
           <select className="form-select" value={form.bday_month || ""} onChange={(e) => set({ bday_month: e.target.value })}>
@@ -131,7 +203,7 @@ export default function UserRoleFields({ form, setForm, teamLeadAndMgmtUsernames
             {DAYS.map((d) => <option key={d} value={d}>{d}</option>)}
           </select>
         </div>
-      </div>
+      </div>}
     </>
   );
 }

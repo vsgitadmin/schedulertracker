@@ -10,6 +10,11 @@ const notificationSchema = new mongoose.Schema({
   // string and matched with `NOT LIKE '%user%'`, a substring check that
   // could false-positive when one username is a substring of another.
   seenBy: { type: [String], default: [] },
-});
+  // Which bell roles see it: empty (or missing, on older rows) = every role with the
+  // bell (admin + management); otherwise only these roles, e.g. ["admin"].
+  roles: { type: [String], default: [] },
+},
+  { timestamps: true } // createdAt / updatedAt, kept by Mongoose on every write
+);
 
 module.exports = mongoose.model("Notification", notificationSchema);

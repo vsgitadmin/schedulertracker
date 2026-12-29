@@ -45,6 +45,15 @@ export function useSetChangeOrderApproval() {
   });
 }
 
+/** Client login: Approve / Reject / Revise and resubmit a CO (routes/clientPortal.js POST /change-orders/:id/respond). */
+export function useRespondChangeOrder() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, decision, comment }) => api.post(`/client-portal/change-orders/${id}/respond`, { decision, comment }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["change-orders"] }),
+  });
+}
+
 export function useToggleChangeOrderBilled() {
   const qc = useQueryClient();
   return useMutation({

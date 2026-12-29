@@ -10,7 +10,9 @@ const requestLogSchema = new mongoose.Schema({
   ip: { type: String, default: "" },
   durationMs: { type: Number, default: 0 },
   userAgent: { type: String, default: "" },
-});
+},
+  { timestamps: true } // createdAt / updatedAt, kept by Mongoose on every write
+);
 
 // Recommended improvement over the original (which grew forever): auto-expire
 // after 90 days. Remove this index (and the field) if indefinite retention

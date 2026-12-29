@@ -57,36 +57,38 @@ export default function RequestLogPage() {
         <StatPill num={errorCount} label="Errors" color="#e74c3c" />
       </div>
 
-      <div className="filter-bar row g-2">
-        <div className="col-md-3"><input className="form-control" placeholder="Search path/user…" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
-        <div className="col-md-2">
+      <div className="filter-bar">
+        <div className="row g-2">
+        <div className="col-12 col-md-4 col-xl-3"><input className="form-control" placeholder="Search path/user…" value={search} onChange={(e) => setSearch(e.target.value)} /></div>
+        <div className="col-6 col-md-2">
           <select className="form-select" value={methodFilter} onChange={(e) => setMethodFilter(e.target.value)}>
             <option value="">All methods</option>
             {Object.keys(agg.methods).map((m) => <option key={m} value={m}>{m}</option>)}
           </select>
         </div>
-        <div className="col-md-2">
+        <div className="col-6 col-md-2">
           <select className="form-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
             <option value="">All statuses</option>
             <option value="2">2xx</option><option value="3">3xx</option><option value="4">4xx</option><option value="5">5xx</option>
           </select>
         </div>
-        <div className="col-md-2">
+        <div className="col-6 col-md-2">
           <select className="form-select" value={userFilter} onChange={(e) => setUserFilter(e.target.value)}>
             <option value="">All users</option>
             {users.map((u) => <option key={u} value={u}>{u}</option>)}
           </select>
         </div>
-        <div className="col-md-2">
+        <div className="col-6 col-md-2">
           <select className="form-select" value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)}>
             <option value="">All roles</option>
             <option value="admin">admin</option><option value="management">management</option><option value="team_lead">team_lead</option>
           </select>
         </div>
+        </div>
       </div>
 
       <div className="table-wrap theme-deepblue">
-        <table className="table table-sm mb-0">
+        <table className="table table-sm mb-0 log-table">
           <thead>
             <tr><th>Timestamp</th><th>Method</th><th>Path</th><th>Status</th><th>User</th><th>Role</th><th>IP</th><th>Duration</th><th>User Agent</th></tr>
           </thead>

@@ -1,16 +1,27 @@
 const mongoose = require("mongoose");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
 const createSafeRouter = require("../utils/safeRouter");
 const { Rfi, Record } = require("../models");
 const { requireAuth, requireRole } = require("../middleware/auth");
-const { writeLog } = require("../services/logging");
+const upload = require("../middleware/upload");
+const { writeLog, pushNotification } = require("../services/logging");
 const statusEngine = require("../services/statusEngine");
 const { canDeleteRfis } = require("../services/settingsService");
+const { isClientFacingRfi } = require("../services/clientScope");
+const { sendRfiEmail } = require("../services/mailer");
+const { clientMailUsers } = require("../services/clientActivityMail");
+const { buildRfiEmailDraft, parseRfiEmail, toRfiEmailRow, rfiEmailName, rfiEmailPdfName, refreshSavedEmail, linkedSubmissionNames } = require("../services/rfiEmail");
 const { mountMarkupRoutes, deleteMarkupFiles } = require("../utils/markupRoutes");
+const { RFI_MARKUPS_DIR, saveUploadedFile, resolveRfiMarkupPath, deleteRfiMarkupFile } = require("../utils/fileStorage");
 
 // "Connection Design Query" is an internal question to the connection engineer:
 // it has no external addressee and is kept off the weekly status report.
 const CONNECTION_DESIGN_TYPE = "Connection Design Query";
-const RFI_TYPES = ["RFI", "Clarification", "BFA Clarification", "Field Verification", "GC to Verify", "Technical Query", CONNECTION_DESIGN_TYPE, "Other"];
+const RFI_TYPES = ["RFI", "Clarification", "BFA Clarification", "Technical Query", CONNECTION_DESIGN_TYPE, "Other"];
+// No longer offered, but older RFIs may have them: an edit keeps one as-is (never resets it to "RFI").
+const RETIRED_RFI_TYPES = ["Field Verification", "GC to Verify"];
 const RFI_ADDRESSEES = ["Fabricator", "EOR / Architect", "GC", "Other Trades (Deck / Joist / Others)"];
 
 // Internal RFIs are questions for the admins: only an admin answers and closes their
@@ -22,14 +33,6 @@ const isInternalRfi = (rfi) => rfi.scope === INTERNAL_SCOPE;
 function parseAddressedTo(raw, type, scope) {
   if (type === CONNECTION_DESIGN_TYPE || scope === INTERNAL_SCOPE) return "";
   return RFI_ADDRESSEES.includes(raw) ? raw : "";
-}
-
-/** Answered questions (responseReceivedDate set; on Internal RFIs, "Closed") go to the
- * bottom, unanswered ones first, each group in its existing order. Question numbers
- * everywhere (details modal, markup, PDF export) are the list position, so they renumber
- * with it. Applied when saving, and in toRow so RFIs saved before this show it too. */
-function orderAnsweredLast(questions) {
-  return [...questions.filter((q) => !q.responseReceivedDate), ...questions.filter((q) => q.responseReceivedDate)];
 }
 
 /** A question can only be marked received (Internal: closed) once it has an answer. Questions
@@ -113,9 +116,8 @@ function canChangeAnswer(isAdmin, internal, question) {
  *   answer, received date and who-answered (a new Internal question starts unanswered);
  * - otherwise answeredBy/answeredByAdmin record who marked it answered (kept when the
  *   answer is unchanged, cleared when it's marked unanswered);
- * - a question marked received needs an answer;
- * - answered questions go to the bottom.
- * Returns { questions, error }. */
+ * - a question marked received needs an answer.
+ * Questions keep the order they were entered in. Returns { questions, error }. */
 function prepareQuestions(parsed, scope, isAdmin, user, existing = []) {
   const internal = scope === INTERNAL_SCOPE;
   const byId = new Map(existing.map((q) => [String(q._id), q]));
@@ -128,26 +130,38 @@ function prepareQuestions(parsed, scope, isAdmin, user, existing = []) {
         responseReceivedDate: old?.responseReceivedDate || null,
         answeredBy: old?.answeredBy || "",
         answeredByAdmin: !!old?.answeredByAdmin,
+        clientAnsweredAt: old?.clientAnsweredAt || null,
       };
     }
-    if (!q.responseReceivedDate) return { ...q, answeredBy: "", answeredByAdmin: false };
+    if (!q.responseReceivedDate) return { ...q, answeredBy: "", answeredByAdmin: false, clientAnsweredAt: null };
     const unchanged = old?.responseReceivedDate && (old.answer || "") === q.answer;
     return unchanged
-      ? { ...q, answeredBy: old.answeredBy || "", answeredByAdmin: !!old.answeredByAdmin }
-      : { ...q, answeredBy: user, answeredByAdmin: isAdmin };
+      ? { ...q, answeredBy: old.answeredBy || "", answeredByAdmin: !!old.answeredByAdmin, clientAnsweredAt: old.clientAnsweredAt || null }
+      : { ...q, answeredBy: user, answeredByAdmin: isAdmin, clientAnsweredAt: null };
   });
+  // A client's unsent draft answer (clientPortal.js) isn't on the form — keep it.
+  for (const q of questions) {
+    const old = q._id ? byId.get(String(q._id)) : null;
+    if (old?.clientDraft) Object.assign(q, { clientDraft: old.clientDraft, clientDraftAt: old.clientDraftAt, clientDraftBy: old.clientDraftBy });
+  }
   const error = receivedWithoutAnswerError(questions, scope, existing);
-  return { questions: orderAnsweredLast(questions), error };
+  return { questions, error };
 }
 
-function toQuestionRow(q) {
+/** `sentOut`: this is an Internal RFI already handed off as an External RFI — its questions closed
+ * without a response went to that External RFI (createExternalFromInternal) and are flagged
+ * `sent_external`, so the UI shows them as "External", not answered. */
+function toQuestionRow(q, sentOut = false) {
   return {
+    sent_external: sentOut && !!q.responseReceivedDate && !(q.answer || "").trim(),
     id: String(q._id),
     text: q.text,
     answer: q.answer || "",
     response_received_date: q.responseReceivedDate ? statusEngine.fmtDateOnlyISO(q.responseReceivedDate) : "",
     answered_by: q.answeredBy || "",
     answered_by_admin: !!q.answeredByAdmin, // locked to admins — see canChangeAnswer
+    answered_by_client: !!q.clientAnsweredAt, // answered by the client from the client portal
+    client_answered_at: q.clientAnsweredAt ? new Date(q.clientAnsweredAt).toISOString() : "", // shown under the answer with answered_by
   };
 }
 
@@ -157,7 +171,7 @@ function toRow(rfi) {
   // question so the UI only ever has to deal with the `questions` list.
   const questions =
     rfi.questions && rfi.questions.length
-      ? orderAnsweredLast(rfi.questions).map(toQuestionRow)
+      ? rfi.questions.map((q) => toQuestionRow(q, isInternalRfi(rfi) && !!rfi.externalRfiId))
       : rfi.description
       ? [{ id: "legacy", text: rfi.description, answer: "", response_received_date: rfi.actualReturnDate ? statusEngine.fmtDateOnlyISO(rfi.actualReturnDate) : "" }]
       : [];
@@ -183,7 +197,10 @@ function toRow(rfi) {
     approval_status: isRfiApproved(rfi) ? "Approved" : "Pending",
     approved_by: rfi.approvedBy || "",
     approved_at: rfi.approvedAt ? new Date(rfi.approvedAt).toISOString() : "",
+    external_rfi_id: rfi.externalRfiId ? String(rfi.externalRfiId) : "",
+    source_internal_rfi_id: rfi.sourceInternalRfiId ? String(rfi.sourceInternalRfiId) : "",
     status_note: rfi.statusNote || "",
+    client_email: toRfiEmailRow(rfi.clientEmail),
     created_by: rfi.createdBy || "",
     created_at: rfi.createdAt ? new Date(rfi.createdAt).toISOString() : "",
     updated_by: rfi.updatedBy || "",
@@ -269,9 +286,12 @@ router.post("/", requireRole(...RFI_EDIT_ROLES), async (req, res) => {
     const expectedRaw = String(b.expected_response_date || "").trim();
     const type = RFI_TYPES.includes(b.type) ? b.type : "RFI";
     const scope = parseScope(b.scope);
-    // An admin's own RFI needs no further approval; anyone else's waits for an admin.
-    const isApprover = RFI_APPROVER_ROLES.includes(req.session.role);
-    const { questions, error } = prepareQuestions(parseQuestions(b.questions), scope, isApprover, user);
+    // An admin's own External RFI needs no further approval; anyone else's waits for an admin.
+    // Internal RFIs always wait — approving one is what turns it into an External RFI
+    // (see POST /:id/approve), so it can't be skipped at creation.
+    const isAdmin = RFI_APPROVER_ROLES.includes(req.session.role);
+    const isApprover = isAdmin && scope !== INTERNAL_SCOPE;
+    const { questions, error } = prepareQuestions(parseQuestions(b.questions), scope, isAdmin, user);
 
     if (!project || !title || !dateRaw || !expectedRaw || !questions.length) {
       return res.status(400).json({ ok: false, error: "Please fill all required fields and add at least one question." });
@@ -317,10 +337,21 @@ router.put("/:id", requireRole(...RFI_EDIT_ROLES), async (req, res) => {
     const title = String(b.title || "").trim();
     const dateRaw = String(b.date || "").trim();
     const expectedRaw = String(b.expected_response_date || "").trim();
-    const type = RFI_TYPES.includes(b.type) ? b.type : "RFI";
     const scope = parseScope(b.scope);
-    const existing = await Rfi.findById(req.params.id).select("questions").lean();
+    const existing = await Rfi.findById(req.params.id).select("questions scope externalRfiId type").lean();
     if (!existing) return res.status(404).json({ ok: false, error: "RFI not found." });
+    const keepsRetiredType = RETIRED_RFI_TYPES.includes(b.type) && b.type === existing.type;
+    const type = RFI_TYPES.includes(b.type) || keepsRetiredType ? b.type : "RFI";
+    if (existing.externalRfiId && scope !== INTERNAL_SCOPE) {
+      return res.status(400).json({ ok: false, error: "This Internal RFI was already sent as an External RFI — edit that one instead." });
+    }
+    // The form was opened before the client answered — saving it would wipe or overwrite their response.
+    const loadedAt = new Date(b.loaded_updated_at || 0);
+    if (b.loaded_updated_at !== undefined && (existing.questions || []).some((q) => q.clientAnsweredAt && q.clientAnsweredAt > loadedAt)) {
+      return res.status(409).json({ ok: false, error: "The client responded to this RFI while you were editing. Close this form, refresh and edit it again." });
+    }
+    // Switching an RFI to Internal sends it back for admin approval (which creates its External RFI).
+    const becameInternal = scope === INTERNAL_SCOPE && existing.scope !== INTERNAL_SCOPE;
     const isAdmin = RFI_APPROVER_ROLES.includes(req.session.role);
     const { questions, error } = prepareQuestions(parseQuestions(b.questions), scope, isAdmin, user, existing.questions || []);
 
@@ -343,6 +374,7 @@ router.put("/:id", requireRole(...RFI_EDIT_ROLES), async (req, res) => {
         expectedResponseDate: statusEngine.parseDate(expectedRaw),
         statusNote: String(b.status_note ?? "").trim(),
         linkedSubmissionIds: parseLinkedSubmissionIds(b.linked_submission_ids),
+        ...(becameInternal ? { approvalStatus: "Pending", approvedBy: "", approvedAt: null } : {}),
         updatedBy: user,
         updatedAt: new Date(),
       },
@@ -381,11 +413,233 @@ router.delete("/:id", requireAuth, async (req, res) => {
  * Approving stamps approvedBy/approvedAt; `approved: false` puts the RFI back to
  * awaiting approval (an approval given by mistake can be undone).
  */
+/** The next External number for a project and type (RFI, Clarification, … each count separately):
+ * the highest existing External number of that type + 1, keeping its zero-padding and any
+ * prefix/suffix (001, 002, 005, 006 → 007; "RFI-012" → "RFI-013"). Numbers without digits are
+ * ignored; a type with none yet starts at 1 (see below for padding). RFIs saved without a type count as "RFI". */
+async function nextExternalRfiNumber(project, type) {
+  const typeFilter = type === "RFI" ? { type: { $in: ["RFI", "", null] } } : { type };
+  const rows = await Rfi.find({ project, scope: { $ne: INTERNAL_SCOPE }, rfiNumber: { $nin: ["", null] }, ...typeFilter })
+    .select("rfiNumber")
+    .lean();
+  let best = null;
+  for (const { rfiNumber } of rows) {
+    const m = String(rfiNumber).trim().match(/^(.*?)(\d+)(\D*)$/);
+    if (!m) continue;
+    const n = parseInt(m[2], 10);
+    if (!best || n > best.n) best = { n, prefix: m[1], width: m[2].length, suffix: m[3] };
+  }
+  if (best) return `${best.prefix}${String(best.n + 1).padStart(best.width, "0")}${best.suffix}`;
+  // First of its type: "1", padded like the project's other External numbers ("01" if they're 2-digit), else "001".
+  const any = await Rfi.findOne({ project, scope: { $ne: INTERNAL_SCOPE }, rfiNumber: { $regex: /^\d+$/ } })
+    .select("rfiNumber")
+    .lean();
+  return "1".padStart(any ? any.rfiNumber.length : 3, "0");
+}
+
+// How close (in page fractions) a leader line's end must be to an answered question's cloud for the
+// line's plain box to count as a note on that question. A label's size isn't stored unless it was
+// resized, so its area is estimated around label_x/label_y (the label sits beside that point).
+const ATTACH_MARGIN = 0.02;
+const DEFAULT_LABEL_W = 0.2;
+const DEFAULT_LABEL_H = 0.04;
+
+/** True when page point (px, py) lands on mark `m`'s cloud (with a small margin) or on its callout label. */
+function pointTouchesMark(px, py, m) {
+  if ([px, py, m.x, m.y, m.w, m.h].some((v) => typeof v !== "number")) return false;
+  const onBox = px >= m.x - ATTACH_MARGIN && px <= m.x + m.w + ATTACH_MARGIN && py >= m.y - ATTACH_MARGIN && py <= m.y + m.h + ATTACH_MARGIN;
+  if (onBox) return true;
+  if (typeof m.labelX !== "number" || typeof m.labelY !== "number") return false;
+  const lw = (m.labelW || DEFAULT_LABEL_W) + ATTACH_MARGIN;
+  const lh = (m.labelH || DEFAULT_LABEL_H) / 2 + ATTACH_MARGIN;
+  return px >= m.labelX - lw && px <= m.labelX + lw && py >= m.labelY - lh && py <= m.labelY + lh;
+}
+
+/**
+ * Copies an Internal RFI's Mark Up PDFs onto its new External RFI. Each PDF and pasted image is
+ * copied to a new file owned by the External RFI (deleting either RFI deletes only its own files).
+ * Marks and connected images are re-pointed from the Internal question to the External one via
+ * `questionIdMap` (old id → new id).
+ *
+ * Everything attached to a question that doesn't go out (answered internally) stays behind:
+ * its clouds (with their labels and leader lines), images and text notes connected to it, and any
+ * plain box (no question) whose leader line ends on one of its clouds or labels — a note pointing
+ * at that answer. Other plain boxes are kept. A PDF whose file is missing on disk is skipped.
+ * Returns { docs, files } — `files` are the new filenames, so the caller can remove them if
+ * creating the RFI fails.
+ */
+function copyMarkupDocsForExternal(markupDocs, externalId, questionIdMap) {
+  const docs = [];
+  const files = [];
+  const copyFile = (filename, prefix, originalName) => {
+    const src = resolveRfiMarkupPath(filename);
+    if (!src) return null;
+    const name = saveUploadedFile(RFI_MARKUPS_DIR, `${externalId}_${prefix}${crypto.randomBytes(3).toString("hex")}`, originalName, fs.readFileSync(src));
+    files.push(name);
+    return name;
+  };
+  const goesOut = (qid) => !qid || questionIdMap.has(String(qid));
+  const remap = (qid) => (qid ? questionIdMap.get(String(qid)) || "" : "");
+
+  for (const raw of markupDocs || []) {
+    const doc = typeof raw.toObject === "function" ? raw.toObject() : raw;
+    const filename = copyFile(doc.filename, "", doc.originalName || "markup.pdf");
+    if (!filename) continue;
+
+    const allMarks = doc.marks || [];
+    const answeredMarks = allMarks.filter((m) => !goesOut(m.questionId));
+    // A plain box whose leader line ends on an answered question's cloud/label is a note on that answer.
+    const pointsAtAnswered = (m) =>
+      (m.lines || []).some((l) => answeredMarks.some((a) => a.page === m.page && pointTouchesMark(l.x, l.y, a)));
+    const marks = allMarks
+      .filter((m) => (m.questionId ? goesOut(m.questionId) : !pointsAtAnswered(m)))
+      .map((m) => ({ ...m, questionId: remap(m.questionId) }));
+
+    const images = [];
+    for (const im of doc.images || []) {
+      if (!goesOut(im.questionId)) continue; // connected to an answered question — stays with it
+      const copy = { ...im, questionId: remap(im.questionId) };
+      if (im.kind !== "text" && im.filename) {
+        copy.filename = copyFile(im.filename, "img", `image${path.extname(im.filename) || ".png"}`);
+        if (!copy.filename) continue; // image file gone — leave it out
+      }
+      images.push(copy);
+    }
+    const { _id, ...rest } = doc; // a fresh sub-document id on the External RFI
+    docs.push({ ...rest, filename, marks, images, stamps: (doc.stamps || []).map((st) => ({ ...st })) });
+  }
+  return { docs, files };
+}
+
+/** The type of the External RFI made from an Internal one: a Connection Design Query goes out as a plain RFI. */
+const externalTypeOf = (rfi) => (rfi.type === CONNECTION_DESIGN_TYPE ? "RFI" : rfi.type || "RFI");
+
+/**
+ * Approving an Internal RFI hands it off: a new External RFI is created from its *unanswered*
+ * questions — no response text and not closed; the ones the admin answered are settled
+ * internally (same type, title, linked submissions and Mark Up PDFs, next External number for that
+ * type, dated today, already approved). The Internal RFI is then closed — every still-open question
+ * is closed, keeping the admin's response (unanswered ones stay blank). `rfi` is the Internal
+ * RFI document (already marked approved by the caller). Returns the new External RFI, or null
+ * when the admin answered everything (nothing left to send out).
+ */
+async function createExternalFromInternal(rfi, user) {
+  const now = new Date();
+  const unanswered = (rfi.questions || []).filter((q) => !q.responseReceivedDate && !(q.answer || "").trim());
+  // A legacy RFI (no questions, just a description) goes out whole unless it was already returned.
+  const legacyOpen = !rfi.questions.length && !!rfi.description && !rfi.actualReturnDate;
+
+  for (const q of rfi.questions) {
+    if (q.responseReceivedDate) continue;
+    q.responseReceivedDate = now;
+    q.answeredBy = user;
+    q.answeredByAdmin = true;
+  }
+  if (!rfi.questions.length) rfi.actualReturnDate = rfi.actualReturnDate || now;
+  if (!unanswered.length && !legacyOpen) return null;
+
+  const today = statusEngine.todayUTC();
+  // Keep the internal RFI's response window (date → expected), counted from today; default a week.
+  const from = statusEngine.parseDate(rfi.date);
+  const to = statusEngine.parseDate(rfi.expectedResponseDate);
+  const windowDays = from && to && to >= from ? statusEngine.daysBetween(to, from) : 7;
+  const type = externalTypeOf(rfi);
+  const rfiNumber = await nextExternalRfiNumber(rfi.project, type);
+
+  // Fresh ids up front so the copied markups can point at the External RFI and its questions.
+  const externalId = new mongoose.Types.ObjectId();
+  const questionIdMap = new Map();
+  const questions = unanswered.map((q) => {
+    const _id = new mongoose.Types.ObjectId();
+    questionIdMap.set(String(q._id), String(_id));
+    return { _id, text: q.text };
+  });
+  const markups = copyMarkupDocsForExternal(rfi.markupDocs, externalId, questionIdMap);
+
+  let external;
+  try {
+    external = await Rfi.create({
+      _id: externalId,
+      project: rfi.project,
+      scope: "External",
+      type,
+      addressedTo: "",
+      rfiNumber,
+      title: rfi.title,
+      questions,
+      description: legacyOpen ? rfi.description : "",
+      date: today,
+      expectedResponseDate: new Date(today.getTime() + windowDays * 86400000),
+      linkedSubmissionIds: rfi.linkedSubmissionIds || [],
+      approvalStatus: "Approved",
+      approvedBy: user,
+      approvedAt: now,
+      sourceInternalRfiId: rfi._id,
+      markupDocs: markups.docs,
+      createdBy: user,
+      createdAt: now,
+    });
+  } catch (err) {
+    for (const f of markups.files) deleteRfiMarkupFile(f); // don't leave orphaned copies behind
+    throw err;
+  }
+
+  rfi.externalRfiId = external._id;
+  return external;
+}
+
 router.post("/:id/approve", requireRole(...RFI_APPROVER_ROLES), async (req, res) => {
   const approved = req.body?.approved !== false;
   try {
     const rfi = await Rfi.findById(req.params.id);
     if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
+    if (isInternalRfi(rfi) && rfi.externalRfiId) {
+      return res.status(400).json({
+        ok: false,
+        error: approved
+          ? "This Internal RFI has already been approved and sent as an External RFI."
+          : "This Internal RFI was already sent as an External RFI — its approval can't be undone.",
+      });
+    }
+    if (approved && isInternalRfi(rfi)) {
+      // Claim it atomically so a double click can't create two External RFIs.
+      const claimed = await Rfi.findOneAndUpdate(
+        { _id: rfi._id, externalRfiId: null },
+        { $set: { externalRfiId: new mongoose.Types.ObjectId() } }
+      );
+      if (!claimed) return res.status(409).json({ ok: false, error: "This Internal RFI is already being approved." });
+      const user = req.session.username;
+      let external;
+      try {
+        rfi.approvalStatus = "Approved";
+        rfi.approvedBy = user;
+        rfi.approvedAt = new Date();
+        rfi.updatedBy = user;
+        rfi.updatedAt = new Date();
+        external = await createExternalFromInternal(rfi, user);
+        // Nothing left unanswered → no External RFI; clear the claim placeholder (already null in memory, so mark it).
+        if (!external) {
+          rfi.externalRfiId = null;
+          rfi.markModified("externalRfiId");
+        }
+        await rfi.save();
+      } catch (e) {
+        if (external) await Rfi.deleteOne({ _id: external._id }).catch(() => {});
+        await Rfi.updateOne({ _id: rfi._id }, { $set: { externalRfiId: null } }).catch(() => {});
+        throw e;
+      }
+      const count = external ? external.questions.length || 1 : 0; // a legacy RFI goes out as one description
+      const sent = external ? `sent as External ${external.type} #${external.rfiNumber}` : "every question answered, no External RFI needed";
+      writeLog("APPROVE-RFI", `Internal ${rfi.type} "${rfi.title}" approved and closed — ${sent}`, user, rfi.project);
+      return res.json({
+        ok: true,
+        message: external
+          ? `"${rfi.title}" approved and closed — External ${external.type} #${external.rfiNumber} created with ${count} unanswered question${count === 1 ? "" : "s"}.`
+          : `"${rfi.title}" approved and closed — every question was answered, so no External RFI was created.`,
+        rfi: toRow(rfi),
+        external_rfi: external ? toRow(external) : null,
+      });
+    }
     rfi.approvalStatus = approved ? "Approved" : "Pending";
     rfi.approvedBy = approved ? req.session.username : "";
     rfi.approvedAt = approved ? new Date() : null;
@@ -432,6 +686,67 @@ router.post("/:id/response", requireRole(...RFI_EDIT_ROLES), async (req, res) =>
   }
 });
 
+/** PUT /api/rfis/:id/status-note — set just the free-text Status (shown on the weekly status report),
+ * from the Mark Up workspace without re-saving the whole form. Body: { status_note }. */
+router.put("/:id/status-note", requireRole(...RFI_EDIT_ROLES), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ ok: false, error: "RFI not found." });
+  const statusNote = String(req.body?.status_note ?? "").trim();
+  if (statusNote.length > 500) return res.status(400).json({ ok: false, error: "Status is too long (500 characters max)." });
+  const rfi = await Rfi.findById(req.params.id);
+  if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
+  const before = rfi.statusNote || "";
+  rfi.statusNote = statusNote;
+  rfi.updatedBy = req.session.username;
+  rfi.updatedAt = new Date();
+  await rfi.save();
+  writeLog("RFI-STATUS", `title='${rfi.title}' status '${before}'→'${statusNote}'`, req.session.username, rfi.project);
+  res.json({ ok: true, message: "Status updated.", rfi: toRow(rfi) });
+});
+
+/** PUT /api/rfis/:id/details — just the header fields (Internal/External, Type, Addressed To, RFI
+ * Number, Title, Date, Expected Response Date) and linked submissions, from the Mark Up workspace without re-saving the
+ * whole form. Same rules as PUT /:id. Body: { scope, type, addressed_to, rfi_number, title, date,
+ * expected_response_date, linked_submission_ids? } — links are left alone when not sent. */
+router.put("/:id/details", requireRole(...RFI_EDIT_ROLES), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ ok: false, error: "RFI not found." });
+  const b = req.body || {};
+  const rfi = await Rfi.findById(req.params.id);
+  if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
+
+  const title = String(b.title || "").trim();
+  if (!title) return res.status(400).json({ ok: false, error: "Title is required." });
+  const date = statusEngine.parseDate(String(b.date || "").trim());
+  const expectedResponseDate = statusEngine.parseDate(String(b.expected_response_date || "").trim());
+  if (!date || !expectedResponseDate) return res.status(400).json({ ok: false, error: "Date and Expected Response Date are required." });
+  const scope = parseScope(b.scope);
+  const keepsRetiredType = RETIRED_RFI_TYPES.includes(b.type) && b.type === rfi.type;
+  const type = RFI_TYPES.includes(b.type) || keepsRetiredType ? b.type : "RFI";
+  if (rfi.externalRfiId && scope !== INTERNAL_SCOPE) {
+    return res.status(400).json({ ok: false, error: "This Internal RFI was already sent as an External RFI — edit that one instead." });
+  }
+  // Switching an RFI to Internal sends it back for admin approval (which creates its External RFI).
+  const becameInternal = scope === INTERNAL_SCOPE && rfi.scope !== INTERNAL_SCOPE;
+
+  rfi.scope = scope;
+  rfi.type = type;
+  rfi.addressedTo = parseAddressedTo(b.addressed_to, type, scope);
+  rfi.rfiNumber = String(b.rfi_number ?? "").trim();
+  rfi.title = title;
+  rfi.date = date;
+  rfi.expectedResponseDate = expectedResponseDate;
+  if (Array.isArray(b.linked_submission_ids)) rfi.linkedSubmissionIds = parseLinkedSubmissionIds(b.linked_submission_ids);
+  if (becameInternal) {
+    rfi.approvalStatus = "Pending";
+    rfi.approvedBy = "";
+    rfi.approvedAt = null;
+  }
+  rfi.updatedBy = req.session.username;
+  rfi.updatedAt = new Date();
+  await rfi.save();
+  writeLog("EDIT-RFI", `project='${rfi.project}' title='${title}' (details from Mark Up)`, req.session.username, rfi.project);
+  res.json({ ok: true, message: `${type} "${title}" updated.`, rfi: toRow(rfi) });
+});
+
 /**
  * POST /api/rfis/:id/questions — append one question to an RFI (used by the
  * Mark Up workspace, so a question found while reviewing drawings can be added
@@ -454,13 +769,61 @@ router.post("/:id/questions", requireRole(...RFI_EDIT_ROLES), async (req, res) =
     const canAnswer = !internal || RFI_APPROVER_ROLES.includes(req.session.role);
     rfi.questions.push({ text, answer: canAnswer ? answer : "", responseReceivedDate: null });
     const added = rfi.questions[rfi.questions.length - 1];
-    // A new (unanswered) question goes above the answered ones.
-    rfi.questions = orderAnsweredLast(rfi.questions).map((q) => q.toObject());
     rfi.updatedBy = req.session.username;
     rfi.updatedAt = new Date();
     await rfi.save();
     writeLog("EDIT-RFI", `title='${rfi.title}' added question='${text}'`, req.session.username, rfi.project);
     res.json({ ok: true, rfi: toRow(rfi), question_id: String(added._id) });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+const SENT_EXTERNAL_ERROR = "This Internal RFI was already sent as an External RFI — edit that one instead.";
+
+/** PUT /api/rfis/:id/questions/:qid — edit a question's text from the Mark Up workspace. Body: { text }.
+ * Its answer, received date and marks are kept. */
+router.put("/:id/questions/:qid", requireRole(...RFI_EDIT_ROLES), async (req, res) => {
+  const text = String(req.body?.text || "").trim();
+  if (!text) return res.status(400).json({ ok: false, error: "Question text is required." });
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ ok: false, error: "RFI not found." });
+  try {
+    const rfi = await Rfi.findById(req.params.id);
+    if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
+    if (rfi.externalRfiId) return res.status(400).json({ ok: false, error: SENT_EXTERNAL_ERROR });
+    const question = rfi.questions.id(req.params.qid);
+    if (!question) return res.status(404).json({ ok: false, error: "Question not found." });
+    const previous = question.text;
+    question.text = text;
+    rfi.updatedBy = req.session.username;
+    rfi.updatedAt = new Date();
+    await rfi.save();
+    writeLog("EDIT-RFI", `title='${rfi.title}' edited question='${previous}' → '${text}'`, req.session.username, rfi.project);
+    res.json({ ok: true, rfi: toRow(rfi) });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+/** DELETE /api/rfis/:id/questions/:qid — remove a question (from the Mark Up workspace) and every
+ * mark tied to it. An RFI keeps at least one question. */
+router.delete("/:id/questions/:qid", requireRole(...RFI_EDIT_ROLES), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ ok: false, error: "RFI not found." });
+  try {
+    const rfi = await Rfi.findById(req.params.id);
+    if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
+    if (rfi.externalRfiId) return res.status(400).json({ ok: false, error: SENT_EXTERNAL_ERROR });
+    const question = rfi.questions.id(req.params.qid);
+    if (!question) return res.status(404).json({ ok: false, error: "Question not found." });
+    if (rfi.questions.length <= 1) return res.status(400).json({ ok: false, error: "An RFI needs at least one question." });
+    const { text } = question;
+    question.deleteOne();
+    for (const doc of rfi.markupDocs) doc.marks = doc.marks.filter((m) => m.questionId !== req.params.qid);
+    rfi.updatedBy = req.session.username;
+    rfi.updatedAt = new Date();
+    await rfi.save();
+    writeLog("EDIT-RFI", `title='${rfi.title}' removed question='${text}'`, req.session.username, rfi.project);
+    res.json({ ok: true, rfi: toRow(rfi) });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
@@ -510,12 +873,12 @@ router.post("/:id/questions/:qid/response", requireRole(...RFI_EDIT_ROLES), asyn
     if (!received) {
       question.answeredBy = "";
       question.answeredByAdmin = false;
+      question.clientAnsweredAt = null;
     } else if (!wasReceived || question.answer !== previousAnswer) {
       question.answeredBy = req.session.username;
       question.answeredByAdmin = isAdmin;
+      question.clientAnsweredAt = null;
     }
-    // Answered (Internal: closed) questions sit at the bottom, and renumber.
-    rfi.questions = orderAnsweredLast(rfi.questions).map((q) => q.toObject());
     rfi.updatedBy = req.session.username;
     rfi.updatedAt = new Date();
     await rfi.save();
@@ -524,6 +887,205 @@ router.post("/:id/questions/:qid/response", requireRole(...RFI_EDIT_ROLES), asyn
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
+});
+
+// ── Email to client ─────────────────────────────────────────────────────────
+// Staff preview the email and send it for approval: the users picked in Settings ("Client Activity
+// Emails") are emailed, not the client. An admin edits it if needed and approves it, which sends it to the client. An admin's own email needs no second approval.
+
+/** Why this RFI can't be emailed to the client, or null when it can. */
+function clientEmailError(rfi) {
+  if (!isRfiApproved(rfi)) return "This RFI is awaiting admin approval — it can be emailed once it's approved.";
+  if (!isClientFacingRfi(rfi)) return "Internal RFIs and Connection Design Queries are not sent to the client.";
+  if (isRfiAnswered(rfi)) return "Every question on this RFI is already answered.";
+  return null;
+}
+
+const EMAIL_CHANGED_ERROR = "This email was changed or handled by someone else. Close it and open it again.";
+// A send that never finished (the server stopped midway) can be retried after this long.
+const STALE_SENDING_MS = 5 * 60 * 1000;
+const emailRev = (rfi) => rfi.clientEmail?.rev || 0;
+/** Matches the RFI only while its email is still at `rev` (none requested yet = 0). */
+const atEmailRev = (id, rev) => ({ _id: id, "clientEmail.rev": rev ? rev : { $in: [null, 0] } });
+const isSending = (rfi) =>
+  rfi.clientEmail?.status === "Sending" && Date.now() - new Date(rfi.clientEmail.reviewedAt).getTime() < STALE_SENDING_MS;
+
+/** Loads the RFI for an email action, or answers the request with the reason it can't go ahead (→ null). */
+async function loadForEmail(req, res) {
+  const rfi = mongoose.isValidObjectId(req.params.id) ? await Rfi.findById(req.params.id).lean() : null;
+  if (!rfi) {
+    res.status(404).json({ ok: false, error: "RFI not found." });
+    return null;
+  }
+  if (Number(req.body.rev) !== emailRev(rfi) || isSending(rfi)) {
+    res.status(409).json({ ok: false, error: EMAIL_CHANGED_ERROR });
+    return null;
+  }
+  return rfi;
+}
+
+/** GET /api/rfis/:id/email — the email to preview: the requested one while it waits for (or was refused by) an
+ * admin, else a new one. `rev` goes back with the action taken on it. */
+router.get("/:id/email", requireAuth, async (req, res) => {
+  const rfi = mongoose.isValidObjectId(req.params.id) ? await Rfi.findById(req.params.id).lean() : null;
+  if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
+  const name = await rfiEmailName(rfi);
+  const draft = await buildRfiEmailDraft(rfi, name);
+  const current = toRfiEmailRow(rfi.clientEmail);
+  const saved = current && current.status !== "Sent" ? { to: current.to || draft.to, ...refreshSavedEmail(rfi, name) } : {};
+  res.json({
+    ok: true,
+    rfi: toRow(rfi),
+    rev: emailRev(rfi),
+    email: { ...draft, ...saved },
+    name, // what subject / body call the RFI
+    pdf_name: rfiEmailPdfName(name),
+    has_submission: (await linkedSubmissionNames(rfi)).length > 0, // else the email uses the RFI's title
+    blocked: clientEmailError(rfi) || "",
+    approval_emails_to: (await clientMailUsers()).map((u) => u.username), // who a request for approval is emailed to
+  });
+});
+
+const isPdf = (buffer) => buffer?.subarray(0, 5).toString() === "%PDF-";
+
+/** GET /api/rfis/:id/approval-email — admin: the email that would go to the client if this RFI were approved now.
+ * An Internal RFI goes out as a new External one, so it's shown with the number that one would get. */
+router.get("/:id/approval-email", requireRole(...RFI_APPROVER_ROLES), async (req, res) => {
+  let rfi = mongoose.isValidObjectId(req.params.id) ? await Rfi.findById(req.params.id).select("-markupDocs").lean() : null;
+  if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
+  if (isInternalRfi(rfi)) {
+    const type = externalTypeOf(rfi);
+    rfi = { ...rfi, type, rfiNumber: await nextExternalRfiNumber(rfi.project, type) };
+  }
+  const name = await rfiEmailName(rfi);
+  res.json({
+    ok: true,
+    name,
+    email: await buildRfiEmailDraft(rfi, name),
+    pdf_name: rfiEmailPdfName(name),
+    has_submission: (await linkedSubmissionNames(rfi)).length > 0,
+  });
+});
+
+/** POST /api/rfis/:id/email/request — send the previewed email for approval: emails the users picked in
+ * Settings, and puts it on the admins' bell and Reminders page. Multipart: { rev, to, subject, body } and,
+ * when it could be built, the `pdf`. */
+router.post("/:id/email/request", requireAuth, upload.single("pdf"), async (req, res) => {
+  const user = req.session.username;
+  const mail = parseRfiEmail(req.body, { needRecipient: false });
+  if (mail.error) return res.status(400).json({ ok: false, error: mail.error });
+  const rfi = await loadForEmail(req, res);
+  if (!rfi) return;
+  const blocked = clientEmailError(rfi);
+  if (blocked) return res.status(400).json({ ok: false, error: blocked });
+  if (rfi.clientEmail?.status === "Pending") {
+    return res.status(409).json({ ok: false, error: "This email is already waiting for admin approval." });
+  }
+  const rev = emailRev(rfi);
+  const name = await rfiEmailName(rfi);
+  const saved = await Rfi.findOneAndUpdate(
+    atEmailRev(rfi._id, rev),
+    { $set: { clientEmail: { ...mail, name, status: "Pending", rev: rev + 1, requestedBy: user, requestedAt: new Date() } } },
+    { new: true }
+  );
+  if (!saved) return res.status(409).json({ ok: false, error: EMAIL_CHANGED_ERROR });
+  writeLog("RFI-EMAIL-REQUEST", `Email for "${name}" sent for admin approval`, user, rfi.project);
+  const plain = (s) => String(s || "").replace(/[|=]/g, " "); // the detail string's own separators
+  pushNotification("RFI EMAIL APPROVAL", `project=${plain(rfi.project)}|rfi=${plain(name)}|requested_by=${plain(user)}`, user, RFI_APPROVER_ROLES);
+
+  // The request is saved and on the admins' list by now, so a mail problem is only reported.
+  const users = await clientMailUsers();
+  const pdf = req.file?.buffer;
+  let emailed = false;
+  if (users.length) {
+    const names = users.map((u) => u.username).join(", ");
+    try {
+      // Exactly the email the client will get, so the approvers see it as the client would.
+      const refused = await sendRfiEmail({ ...mail, to: users.map((u) => u.email), pdf: isPdf(pdf) ? pdf : null, filename: rfiEmailPdfName(name) });
+      emailed = true;
+      writeLog("EMAIL-SENT", `RFI email "${name}" sent for approval to ${names}`, user, rfi.project);
+      if (refused.length) writeLog("EMAIL-FAILED", `RFI email "${name}" for approval refused for ${refused.join(", ")}`, user, rfi.project);
+    } catch (e) {
+      console.error("[EMAIL ERROR]", e.message);
+      writeLog("EMAIL-FAILED", `RFI email "${name}" for approval to ${names}: ${e.message}`, user, rfi.project);
+    }
+  }
+  const result = emailed
+    ? `emailed to ${users.map((u) => u.username).join(", ")}.`
+    : users.length
+      ? "but the approval email could not be sent. Admins can still see it in Reminders."
+      : "but nobody was emailed: no user picked in Settings (Client Activity Emails) has an email address. Admins can still see it in Reminders.";
+  res.json({ ok: true, emailed, message: `Sent for approval, ${result}`, rfi: toRow(saved) });
+});
+
+/** POST /api/rfis/:id/email/send — admin: approve and send to the client. Multipart: { rev, to, subject,
+ * body } as edited, plus `pdf`, the markup PDF the admin's browser built and showed them. */
+router.post("/:id/email/send", requireRole(...RFI_APPROVER_ROLES), upload.single("pdf"), async (req, res) => {
+  const user = req.session.username;
+  const mail = parseRfiEmail(req.body, { needRecipient: true });
+  if (mail.error) return res.status(400).json({ ok: false, error: mail.error });
+  const pdf = req.file?.buffer;
+  if (!isPdf(pdf)) return res.status(400).json({ ok: false, error: "The PDF attachment is missing." });
+  const rfi = await loadForEmail(req, res);
+  if (!rfi) return;
+  const blocked = clientEmailError(rfi);
+  if (blocked) return res.status(400).json({ ok: false, error: blocked });
+
+  // Claim it first, so two admins (or a double click) can't email the client twice.
+  const rev = emailRev(rfi);
+  const now = new Date();
+  const waiting = ["Pending", "Sending"].includes(rfi.clientEmail?.status);
+  const name = await rfiEmailName(rfi);
+  const sending = {
+    ...mail,
+    name,
+    status: "Sending",
+    rev: rev + 1,
+    requestedBy: waiting ? rfi.clientEmail.requestedBy : user,
+    requestedAt: waiting ? rfi.clientEmail.requestedAt : now,
+    reviewedBy: user,
+    reviewedAt: now,
+  };
+  const claimed = await Rfi.findOneAndUpdate(atEmailRev(rfi._id, rev), { $set: { clientEmail: sending } });
+  if (!claimed) return res.status(409).json({ ok: false, error: EMAIL_CHANGED_ERROR });
+
+  let refused;
+  try {
+    refused = await sendRfiEmail({ ...mail, pdf, filename: rfiEmailPdfName(name) });
+  } catch (e) {
+    // Not sent: put it back as it was, so it can be tried again.
+    await Rfi.updateOne(atEmailRev(rfi._id, rev + 1), rfi.clientEmail ? { $set: { clientEmail: rfi.clientEmail } } : { $unset: { clientEmail: 1 } });
+    console.error("[EMAIL ERROR]", e.message);
+    writeLog("EMAIL-FAILED", `RFI email "${name}" to ${mail.to.join(", ")}: ${e.message}`, user, rfi.project);
+    return res.status(502).json({ ok: false, error: `The email could not be sent: ${e.message}` });
+  }
+  const saved = await Rfi.findOneAndUpdate(atEmailRev(rfi._id, rev + 1), { $set: { "clientEmail.status": "Sent" } }, { new: true });
+  const delivered = mail.to.filter((a) => !refused.includes(a));
+  writeLog("EMAIL-SENT", `RFI email "${name}" (requested by ${sending.requestedBy}) sent to ${delivered.join(", ")}`, user, rfi.project);
+  if (refused.length) writeLog("EMAIL-FAILED", `RFI email "${name}" refused for ${refused.join(", ")}`, user, rfi.project);
+  res.json({
+    ok: true,
+    message: `Email sent to ${delivered.join(", ")}.${refused.length ? ` The mail server refused ${refused.join(", ")}.` : ""}`,
+    rfi: saved ? toRow(saved) : null,
+  });
+});
+
+/** POST /api/rfis/:id/email/reject — admin: don't send it. Body: { rev, reason? }. */
+router.post("/:id/email/reject", requireRole(...RFI_APPROVER_ROLES), async (req, res) => {
+  const user = req.session.username;
+  const rfi = await loadForEmail(req, res);
+  if (!rfi) return;
+  if (rfi.clientEmail?.status !== "Pending") return res.status(400).json({ ok: false, error: "This email isn't waiting for approval." });
+  const rev = emailRev(rfi);
+  const reason = String(req.body.reason || "").trim().slice(0, 500);
+  const saved = await Rfi.findOneAndUpdate(
+    atEmailRev(rfi._id, rev),
+    { $set: { "clientEmail.status": "Rejected", "clientEmail.rev": rev + 1, "clientEmail.reviewedBy": user, "clientEmail.reviewedAt": new Date(), "clientEmail.rejectReason": reason } },
+    { new: true }
+  );
+  if (!saved) return res.status(409).json({ ok: false, error: EMAIL_CHANGED_ERROR });
+  writeLog("RFI-EMAIL-REJECT", `Email for "${await rfiEmailName(rfi)}" rejected${reason ? `: ${reason}` : ""}`, user, rfi.project);
+  res.json({ ok: true, message: "Email rejected — it was not sent.", rfi: toRow(saved) });
 });
 
 // PDF markup — the "Mark Up" workspace's uploaded PDFs, with cloud marks tying

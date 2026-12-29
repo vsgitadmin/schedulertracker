@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import AppLayout from "../../components/AppLayout";
 import PageHero from "../../components/PageHero";
 import StatPill from "../../components/StatPill";
+import { Bone, SkeletonTableRows } from "../../components/Skeleton";
 import PercentageCell from "../../components/PercentageCell";
 import SwitchToggle from "../../components/SwitchToggle";
 import TypePill from "../../components/TypePill";
@@ -13,6 +14,7 @@ import { useToast } from "../../lib/ToastContext";
 import { api, ApiError, API_URL } from "../../lib/api";
 import { percentageLockReason } from "../../lib/recordEditAccess";
 import { fmtDdMmYy } from "../../lib/dateFormat";
+import { isReviewer } from "../../lib/roles";
 
 const SUBMISSION_TYPES = ["OFA", "FAB", "REAPPROVAL", "REVISION", "FOR REVIEW", "FIELD USE"];
 const STEEL_TYPES = [
@@ -138,7 +140,7 @@ export default function CompletedLogPage() {
   const { user } = useAuth();
   const toast = useToast();
   const qc = useQueryClient();
-  const { data } = useQuery({ queryKey: ["completed-log"], queryFn: () => api.get("/completed-log"), enabled: !!user });
+  const { data, isPending } = useQuery({ queryKey: ["completed-log"], queryFn: () => api.get("/completed-log"), enabled: !!user });
   const [search, setSearch] = useState("");
   const [teamFilter, setTeamFilter] = useState("");
   const [archiverFilter, setArchiverFilter] = useState("");
@@ -203,7 +205,11 @@ export default function CompletedLogPage() {
   if (!user) return null;
 
   const entries = data?.entries || [];
+  const statNum = (n) => (isPending ? <Bone w={28} h={18} /> : n ?? 0);
   const isTeamLead = user.role === "team_lead";
+  // Client login: same page, view only, without the internal columns (the server leaves them out too).
+  const isClient = user.role === "client";
+  const showStaffFilters = !isTeamLead && !isClient;
   const canEditCompletedLog = !!user.can_edit_completed_log;
   const canEditInvoiceReleased = !!user.can_edit_invoice_released;
 
@@ -250,13 +256,13 @@ export default function CompletedLogPage() {
   }
 
   return (
-    <AppLayout allow={["admin", "management", "team_lead"]}>
+    <AppLayout allow={["admin", "management", "team_lead", "client"]}>
       <PageHero
         theme="emerald"
         icon="bi-check2-circle"
         title="Completed Projects Log"
-        meta={`${data?.total ?? 0} archived`}
-        right={
+        meta={isPending ? "Loading…" : `${data?.total ?? 0} archived`}
+        right={!isClient && !isReviewer(user) &&
           <a className="export-btn" href={`${API_URL}/completed-log/export`} target="_blank" rel="noreferrer">
             <i className="bi bi-download" /> Export to Excel
           </a>
@@ -264,22 +270,24 @@ export default function CompletedLogPage() {
       />
 
       <div className="stats-bar">
-        <StatPill num={data?.total ?? 0} label="Total" />
-        <StatPill num={data?.marked_by_user_count ?? 0} label="Marked by user" color="#1a6e4a" />
-        {!isTeamLead && <StatPill num={data?.auto_count ?? 0} label="Auto-archived" color="#7c3aed" />}
+        <StatPill num={statNum(data?.total)} label="Total" />
+        {!isClient && <StatPill num={statNum(data?.marked_by_user_count)} label="Marked by user" color="#1a6e4a" />}
+        {showStaffFilters && <StatPill num={statNum(data?.auto_count)} label="Auto-archived" color="#7c3aed" />}
       </div>
 
-      <div className="filter-bar d-flex flex-wrap align-items-center gap-2">
-        <input className="form-control" style={{ maxWidth: 220 }} placeholder="Search…" value={search} onChange={(e) => setSearch(e.target.value)} />
+      <div className="filter-bar completed-log-filters d-flex flex-wrap align-items-center gap-2">
+        <input className="form-control completed-log-search" style={{ maxWidth: 220 }} placeholder="Search…" value={search} onChange={(e) => setSearch(e.target.value)} />
         <select className="form-select" style={{ maxWidth: 200 }} value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
           <option value="">All projects</option>
           {projectOptions.map((p) => <option key={p} value={p}>{p}</option>)}
         </select>
-        <select className="form-select" style={{ maxWidth: 200 }} value={clientFilter} onChange={(e) => setClientFilter(e.target.value)}>
-          <option value="">All clients</option>
-          {clientOptions.map((c) => <option key={c} value={c}>{c}</option>)}
-        </select>
-        {!isTeamLead && (
+        {!isClient && (
+          <select className="form-select" style={{ maxWidth: 200 }} value={clientFilter} onChange={(e) => setClientFilter(e.target.value)}>
+            <option value="">All clients</option>
+            {clientOptions.map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+        )}
+        {showStaffFilters && (
           <>
             <select className="form-select" style={{ maxWidth: 180 }} value={teamFilter} onChange={(e) => setTeamFilter(e.target.value)}>
               <option value="">All teams</option>
@@ -301,7 +309,7 @@ export default function CompletedLogPage() {
           {steelOptions.map((t) => <option key={t} value={t}>{t}</option>)}
           <option value="__none__">N/A (not set)</option>
         </select>
-        <div className="d-flex align-items-center gap-1">
+        <div className="completed-log-dates d-flex align-items-center gap-1">
           <span className="small text-muted text-nowrap">Completed</span>
           <input
             type="date"
@@ -328,17 +336,16 @@ export default function CompletedLogPage() {
             <i className="bi bi-x-circle" /> Clear filters
           </button>
         )}
-        {hasFilters && <span className="small text-muted">{filtered.length} of {entries.length} shown</span>}
+        {hasFilters && !isPending && <span className="small text-muted">{filtered.length} of {entries.length} shown</span>}
       </div>
 
       <div className="table-wrap theme-emerald">
-        <table className="table table-sm table-hover align-middle mb-0 completed-log-table">
+        <table className={`table table-sm table-hover align-middle mb-0 completed-log-table${isClient ? " client-listing" : ""}`}>
           <thead>
             <tr>
-              <th>Project</th><th>Submission</th><th>Client</th><th>Type</th><th>Team</th>
-              <th>Sub Date</th><th>Due Date</th><th>Completed At</th><th>QA Done</th><th>Type of Submission</th><th>Percentage</th>
-              <th>Billable</th><th>Invoice Released</th>
-              <th>Actions</th>
+              <th>Project</th><th>Submission</th>{!isClient && <th>Client</th>}<th>Type</th>{!isClient && <th>Team</th>}
+              <th>Sub Date</th><th>Due Date</th><th>Completed At</th>{!isClient && <th>QA Done</th>}<th>Type of Submission</th>
+              {!isClient && <><th>Percentage</th><th>Billable</th><th>Invoice Released</th><th>Actions</th></>}
             </tr>
           </thead>
           <tbody>
@@ -346,16 +353,19 @@ export default function CompletedLogPage() {
               <tr key={e.id}>
                 <td className="cl-primary"><a className="proj-link" href={`/projects/${encodeURIComponent(e.project)}`}>{e.project}</a></td>
                 <td><a href={`/projects/${encodeURIComponent(e.project)}`}>{e.submission_name}</a></td>
-                <td>{e.client}</td>
+                {!isClient && <td>{e.client}</td>}
                 <td><TypePill type={e.submission_type} /></td>
-                <td>{e.team}</td>
+                {!isClient && <td>{e.team}</td>}
                 <td className="cl-muted">{fmtDdMmYy(e.sub_date)}</td>
                 <td className="cl-muted">{fmtDdMmYy(e.due_date)}</td>
                 <td className="cl-muted">{fmtDdMmYy(e.completed_at)}</td>
-                <td>
-                  {e.qaqc ? <span className={e.qaqc === "Yes" ? "qp-yes-badge" : "qp-no-badge"}>{e.qaqc}</span> : "—"}
-                </td>
+                {!isClient && (
+                  <td>
+                    {e.qaqc ? <span className={e.qaqc === "Yes" ? "qp-yes-badge" : "qp-no-badge"}>{e.qaqc}</span> : "—"}
+                  </td>
+                )}
                 <td>{e.steel_type || "N/A"}</td>
+                {!isClient && <>
                 <td><PercentageCell value={e.percentage} /></td>
                 <td>
                   <SwitchToggle
@@ -385,11 +395,13 @@ export default function CompletedLogPage() {
                     </button>
                   )}
                 </td>
+                </>}
               </tr>
             ))}
-            {!filtered.length && (
+            {isPending && <SkeletonTableRows cols={isClient ? 7 : 14} rows={10} />}
+            {!isPending && !filtered.length && (
               <tr>
-                <td colSpan={14} className="text-center text-muted py-5">
+                <td colSpan={isClient ? 7 : 14} className="text-center text-muted py-5">
                   <i className="bi bi-inbox" style={{ fontSize: "1.4rem", display: "block", marginBottom: 6 }} />
                   No entries.
                 </td>
@@ -399,7 +411,7 @@ export default function CompletedLogPage() {
         </table>
       </div>
 
-      <InfoModal entry={infoView} onClose={() => setInfoView(null)} showCreator={!isTeamLead} />
+      <InfoModal entry={infoView} onClose={() => setInfoView(null)} showCreator={showStaffFilters} />
 
       <EditModal
         entry={editing}

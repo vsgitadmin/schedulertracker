@@ -3,8 +3,12 @@ import { useEffect, useState } from "react";
 import AppLayout from "../../components/AppLayout";
 import PageHero from "../../components/PageHero";
 import { api, ApiError } from "../../lib/api";
+import { useAuth } from "../../lib/AuthContext";
+import { isReviewer } from "../../lib/roles";
 
 export default function BulkUploadPage() {
+  const { user } = useAuth();
+  const canUpload = !isReviewer(user); // a reviewer only sees the collections and their columns
   const [collections, setCollections] = useState([]);
   const [collection, setCollection] = useState("");
   const [file, setFile] = useState(null);
@@ -75,18 +79,20 @@ export default function BulkUploadPage() {
               <p className="text-muted small mb-1">
                 Expected column order (no header row): <code>{selected.columns}</code>
               </p>
-              <button type="button" className="btn btn-sm btn-outline-secondary" onClick={handleDownloadSample} disabled={sampleBusy}>
+              {canUpload && <button type="button" className="btn btn-sm btn-outline-secondary" onClick={handleDownloadSample} disabled={sampleBusy}>
                 <i className="bi bi-file-earmark-excel" /> {sampleBusy ? "Preparing…" : "Download Sample (.xlsx)"}
-              </button>
+              </button>}
             </div>
           )}
 
+          {canUpload && <>
           <label className="form-label">CSV File</label>
           <input type="file" className="form-control mb-3" accept=".csv" onChange={(e) => setFile(e.target.files?.[0])} required />
 
           <button type="submit" className="btn btn-dark" disabled={busy || !file}>
             <i className="bi bi-upload" /> {busy ? "Uploading…" : "Upload"}
           </button>
+          </>}
         </form>
 
         {error && <div className="alert alert-danger mt-3">{error}</div>}

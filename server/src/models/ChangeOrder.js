@@ -34,6 +34,22 @@ const changeOrderSchema = new mongoose.Schema({
   // routes/changeOrders.js) when approved, and cleared again when not.
   clientApproved: { type: Boolean, default: false },
   clientApprovedDate: { type: Date, default: null },
+  // The client login's answers to this CO from the project page (routes/clientPortal.js
+  // POST /change-orders/:id/respond), oldest first — the last one is the current answer.
+  // "Approved" also sets clientApproved / clientApprovedDate above. "Rejected" and "Revise"
+  // (revise and resubmit) always carry a comment; an approval's comment is optional.
+  clientResponses: {
+    type: [
+      {
+        _id: false,
+        decision: { type: String, enum: ["Approved", "Rejected", "Revise"], required: true },
+        comment: { type: String, default: "" },
+        by: { type: String, default: "" }, // the client user's username
+        at: { type: Date, default: null },
+      },
+    ],
+    default: [],
+  },
   // "Void" on the form's Approved by Client field — the CO is cancelled: it
   // can't be released to finance / invoiced, and is left out of every CO
   // total (dashboards, billing, targets). Setting it pulls the CO back off
@@ -114,6 +130,7 @@ const changeOrderSchema = new mongoose.Schema({
       from: { type: String, default: "" },
       areasRevised: { type: String, default: "" },
       description: { type: String, default: "" },
+      detailedAccount: { type: String, default: "" },
       contractDocs: { type: [{ _id: false, text: { type: String, default: "" }, date: { type: String, default: "" } }], default: [] },
       shopDrawings: { type: [{ _id: false, text: { type: String, default: "" }, date: { type: String, default: "" } }], default: [] },
       savedBy: { type: String, default: "" },

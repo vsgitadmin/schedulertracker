@@ -1,5 +1,5 @@
 const mongoose = require("mongoose");
-const { Project, Client, Record, CompletedLog, EditingLog, Issue, Rfi, ChangeOrder, ActivityLog } = require("../models");
+const { Project, Client, Record, CompletedLog, EditingLog, Issue, Rfi, ChangeOrder, ActivityLog, User } = require("../models");
 
 /**
  * Projects and clients are referenced everywhere by *name* (the name-string
@@ -92,7 +92,7 @@ async function renameProject(oldName, newName, newClient) {
   });
 }
 
-/** Renames a client, carrying the change to its projects and every collection that stores the client name. */
+/** Renames a client, carrying the change to its projects, its client logins and every collection that stores the client name. */
 async function renameClient(oldName, newName) {
   if (!(await Client.exists({ name: oldName }))) throw new RenameError("Client not found.", 404);
   if (newName === oldName) return {};
@@ -107,8 +107,10 @@ async function renameClient(oldName, newName) {
       const res = await Model.updateMany({ client: oldName }, { $set: { client: newName } }, { session });
       if (res.modifiedCount) counts[Model.modelName] = res.modifiedCount;
     }
+    const logins = await User.updateMany({ clientName: oldName }, { $set: { clientName: newName } }, { session });
+    if (logins.modifiedCount) counts.User = logins.modifiedCount;
     return counts;
   });
 }
 
-module.exports = { renameProject, renameClient, RenameError };
+module.exports = { renameProject, renameClient, RenameError, runAtomic };

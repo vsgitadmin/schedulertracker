@@ -13,11 +13,13 @@ const LEGACY_ONHOLD_DIR = path.join(env.uploadDir, "onhold_attachments");
 const PROJECT_IMAGES_DIR = path.join(env.uploadDir, "project_images");
 const RFI_MARKUPS_DIR = path.join(env.uploadDir, "rfi_markups");
 const ISSUE_ATTACHMENTS_DIR = path.join(env.uploadDir, "issue_attachments");
+const SUGGESTION_ATTACHMENTS_DIR = path.join(env.uploadDir, "suggestion_attachments");
 
 fs.mkdirSync(HOLD_IMAGES_DIR, { recursive: true });
 fs.mkdirSync(PROJECT_IMAGES_DIR, { recursive: true });
 fs.mkdirSync(RFI_MARKUPS_DIR, { recursive: true });
 fs.mkdirSync(ISSUE_ATTACHMENTS_DIR, { recursive: true });
+fs.mkdirSync(SUGGESTION_ATTACHMENTS_DIR, { recursive: true });
 fs.mkdirSync(env.backupDir, { recursive: true });
 
 // One-time migration: fold any files left over in the old onhold_attachments
@@ -135,7 +137,28 @@ function deleteIssueAttachmentFile(filename) {
   }
 }
 
+function resolveSuggestionAttachmentPath(filename) {
+  if (!filename) return null;
+  const safe = sanitizeFilename(filename);
+  const p = path.join(SUGGESTION_ATTACHMENTS_DIR, safe);
+  return fs.existsSync(p) ? p : null;
+}
+
+/** Deletes a suggestion's image by filename, if it exists. Safe to call with an empty/unknown filename. */
+function deleteSuggestionAttachmentFile(filename) {
+  const resolved = resolveSuggestionAttachmentPath(filename);
+  if (!resolved) return;
+  try {
+    fs.unlinkSync(resolved);
+  } catch (e) {
+    console.error("[fileStorage] failed deleting", resolved, e.message);
+  }
+}
+
 module.exports = {
+  SUGGESTION_ATTACHMENTS_DIR,
+  resolveSuggestionAttachmentPath,
+  deleteSuggestionAttachmentFile,
   HOLD_IMAGES_DIR,
   PROJECT_IMAGES_DIR,
   RFI_MARKUPS_DIR,

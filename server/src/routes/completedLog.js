@@ -2,23 +2,20 @@ const express = require("express");
 const createSafeRouter = require("../utils/safeRouter");
 const ExcelJS = require("exceljs");
 const { CompletedLog, Record } = require("../models");
-const { requireAuth, requireRole } = require("../middleware/auth");
+const { requireAuth, requireRole, viewerOf } = require("../middleware/auth");
 const { writeLog } = require("../services/logging");
 const { canEditCompletedLog, canEditInvoiceReleased } = require("../services/settingsService");
 const { belongsTo } = require("../services/recordVisibility");
 const { displayPct, editedPct } = require("../utils/percentage");
 const { percentageLockError, isPercentageLocked, isFinanceLocked, LOCK_SELECT } = require("../services/billingLocks");
 const { refreshAmounts } = require("../services/billingAmounts");
+const { stageCapError, replaceSubmission } = require("../services/stageCap");
 const { getAllowedTeamsForUser, getCrossTeamPeers } = require("../services/userHelpers");
 const { requiresBfa } = require("../utils/bfa");
+const { parseLinkedOfaIds, ofaLinkError } = require("../services/ofaLinks");
 const statusEngine = require("../services/statusEngine");
 
 const parseTentative = (v) => ["true", "yes", "1", "on"].includes(String(v ?? "").trim().toLowerCase());
-/** linked_ofa_ids as an array or comma list → unique positive ids. */
-function parseLinkedOfaIds(raw) {
-  const list = Array.isArray(raw) ? raw : String(raw || "").split(",");
-  return [...new Set(list.map((v) => parseInt(String(v).trim(), 10)).filter((n) => Number.isInteger(n) && n > 0))];
-}
 
 const router = createSafeRouter();
 
@@ -42,7 +39,7 @@ async function visibleUsers(username, role) {
 }
 
 async function fetchScoped(req) {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   let rows = await CompletedLog.find({}).sort({ archivedAt: -1 }).lean();
   const users = await visibleUsers(username, role);
   if (users) {
@@ -88,7 +85,6 @@ function toClient(e) {
     transmittal_number: e.transmittalNumber || "",
     bfa_received_date: e.bfaReceivedDate ? statusEngine.fmtDateOnlyISO(e.bfaReceivedDate) : "",
     linked_ofa_ids: (e.linkedOfaIds || []).map(String),
-    no_ofa_reason: e.noOfaReason || "",
   };
 }
 
@@ -240,8 +236,20 @@ router.put("/:id", requireAuth, async (req, res) => {
   }
   try {
     const current = await CompletedLog.findById(req.params.id)
-      .select(`percentage recordId ${LOCK_SELECT}`)
+      .select(`percentage recordId submissionType tentativeDate linkedOfaIds ${LOCK_SELECT}`)
       .lean();
+    // Only a form that sends the links can fix them, so only that one is checked.
+    if (current && update.linkedOfaIds !== undefined) {
+      const linkError = await ofaLinkError({
+        project,
+        submissionType,
+        tentativeDate: update.tentativeDate ?? !!current.tentativeDate,
+        requestedIds: update.linkedOfaIds,
+        linkedOfaIds: update.linkedOfaIds,
+        before: current,
+      });
+      if (linkError) return res.status(400).json({ ok: false, error: linkError });
+    }
     const pct = editedPct(b.percentage, current?.percentage);
     if (pct !== undefined) update.percentage = pct;
     // Submission locked on the Percentage & Amount page — for every role.
@@ -254,6 +262,10 @@ router.put("/:id", requireAuth, async (req, res) => {
       percentageLockError(current, nextPct) ||
       (live && isPercentageLocked(live) ? percentageLockError({ ...live, percentage: current?.percentage }, nextPct) : null);
     if (pctLockError) return res.status(403).json({ ok: false, error: pctLockError });
+    // The project's IFA / IFC submissions can't add up to more than 100%.
+    const ownRow = { submissionType: update.submissionType, steelType: update.steelType, percentage: nextPct || 0 };
+    const capError = await stageCapError(update.project, replaceSubmission(current?.recordId ?? null, ownRow, [`log:${req.params.id}`]), ownRow);
+    if (capError) return res.status(400).json({ ok: false, error: capError });
 
     const entry = await CompletedLog.findByIdAndUpdate(req.params.id, update, { new: true });
     if (!entry) return res.status(404).json({ ok: false, error: "Entry not found" });
@@ -268,6 +280,9 @@ router.put("/:id", requireAuth, async (req, res) => {
           steelType: update.steelType,
           team,
           remarks: update.remarks,
+          // Dates are "YYYY-MM-DD" strings here, Dates on the Record — copy only valid ones.
+          ...(statusEngine.parseDate(update.subDate) ? { subDate: statusEngine.parseDate(update.subDate) } : {}),
+          ...(statusEngine.parseDate(update.dueDate) ? { dueDate: statusEngine.parseDate(update.dueDate) } : {}),
           ...(update.percentage !== undefined ? { percentage: update.percentage } : {}),
           ...(update.tentativeDate !== undefined ? { tentativeDate: update.tentativeDate } : {}),
           ...(update.transmittalNumber !== undefined ? { transmittalNumber: update.transmittalNumber } : {}),

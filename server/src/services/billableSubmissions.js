@@ -18,7 +18,7 @@ const PAGE_SIZE = 20; // rows per page on the Management & Finance dashboards
 const iso = (d) => (d ? new Date(d).toISOString() : "");
 
 function toRow(r) {
-  const { status, tag } = statusEngine.computeStatus(r.dueDate, r.status);
+  const { status, tag } = statusEngine.rowStatus(r);
   return {
     id: r.legacyId,
     record_id: r.legacyId,

@@ -15,7 +15,7 @@ export default function ProjectSubmissionsPage({ params }) {
   // so it must be decoded before use — otherwise it's sent to the API literally and never matches.
   const name = decodeSegment(params.name);
   return (
-    <AppLayout>
+    <AppLayout clientAllowed>
       <SubmissionsDrilldown by="project" name={name} />
     </AppLayout>
   );

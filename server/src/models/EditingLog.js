@@ -20,6 +20,8 @@ const editingLogSchema = new mongoose.Schema({
   correctedByDone: { type: String, default: "0" },
   qcCommentDone: { type: String, default: "0" },
   allowedUsers: { type: [String], default: [] },
-});
+},
+  { timestamps: true } // createdAt / updatedAt, kept by Mongoose on every write
+);
 
 module.exports = mongoose.model("EditingLog", editingLogSchema);

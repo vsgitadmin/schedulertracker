@@ -2,7 +2,7 @@
 
 /** On/off switch — on = "Yes", off = anything else ("No" or unset). Used for
  * QA Done, Billable, and Invoice Released (records dashboard + completed log). */
-export default function SwitchToggle({ value, disabled, onChange, label = "this field", requestConfirm }) {
+export default function SwitchToggle({ value, disabled, onChange, label = "this field", requestConfirm, title }) {
   const on = value === "Yes";
   function toggle() {
     if (disabled) return;
@@ -16,6 +16,7 @@ export default function SwitchToggle({ value, disabled, onChange, label = "this 
       role="switch"
       aria-checked={on}
       aria-label={label}
+      title={title}
       className={`switch-toggle${on ? " on" : ""}`}
       disabled={disabled}
       onClick={toggle}

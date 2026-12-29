@@ -15,8 +15,6 @@ const router = createSafeRouter();
 const OFA_TYPES = new Set(["OFA", "REAPPROVAL", "REVISION", "FOR REVIEW"]);
 const FAB_TYPES = new Set(["FAB", "FIELD USE"]);
 
-const MONEY_FIELDS = ["ofa", "fab", "invoiced_ofa", "invoiced_fab", "ofa_backlog", "fab_backlog"];
-
 const round2 = (n) => Math.round(n * 100) / 100;
 
 /** Project status as the project page's Project Status card shows it. */
@@ -28,22 +26,22 @@ function projectStatus(p) {
 /**
  * GET /api/project-dashboard — admin/finance. One row per project: its
  * status, OFA / FAB values (Project.ifaAmount / ifcAmount, set on the
- * Percentage & Amount page), the amount already invoiced in each (sum of the
+ * Percentage & Amount page) and their total as the PO value, the PO number
+ * (set on the Manage Projects page), the amount already invoiced in each (sum of the
  * stored amounts of submissions that have an invoice number from the Finance
  * Dashboard, grouped by OFA_TYPES / FAB_TYPES), and the backlog (value −
  * invoiced). Change-Order-billed submissions are left out — they aren't part
  * of the OFA/FAB values.
  *
- * ?hideEmpty=1 drops projects whose OFA, FAB, invoiced and backlog amounts are
- * all zero. `counts` (all + per status) is computed after that filter so the
- * status pills match the list. Search/status filtering and sorting stay
- * client-side.
+ * Projects with nothing left to invoice (OFA and FAB backlog both zero, which
+ * includes projects with no amounts set) are left out; an over-invoiced
+ * (negative) backlog stays listed. `counts` (all + per status) is computed
+ * after that filter so the status pills match the list. Search/status
+ * filtering and sorting stay client-side.
  */
 router.get("/", requireRole("admin", "finance"), async (req, res) => {
-  const hideEmpty = ["1", "true"].includes(String(req.query.hideEmpty || "").toLowerCase());
-
   const [projects, invoicedRows] = await Promise.all([
-    Project.find({}).select("name client jobStatus completed ifaAmount ifcAmount").sort({ name: 1 }).lean(),
+    Project.find({}).select("name client poNumber jobStatus completed ifaAmount ifcAmount").sort({ name: 1 }).lean(),
     loadRows({ invoiceNumber: { $nin: ["", null] } }, { includeCompletedLog: true }),
   ]);
 
@@ -59,7 +57,7 @@ router.get("/", requireRole("admin", "finance"), async (req, res) => {
     invoiced.set(r.project, acc);
   }
 
-  let rows = projects.map((p) => {
+  const allRows = projects.map((p) => {
     const ofa = round2(Number(p.ifaAmount) || 0);
     const fab = round2(Number(p.ifcAmount) || 0);
     const inv = invoiced.get(p.name) || { ofa: 0, fab: 0, ofaCount: 0, fabCount: 0 };
@@ -69,6 +67,9 @@ router.get("/", requireRole("admin", "finance"), async (req, res) => {
       project: p.name,
       client: p.client || "",
       status: projectStatus(p),
+      po_number: p.poNumber || "",
+      // PO value = the total project amount (OFA + FAB).
+      po_value: round2(ofa + fab),
       ofa,
       fab,
       invoiced_ofa: invoicedOfa,
@@ -80,7 +81,7 @@ router.get("/", requireRole("admin", "finance"), async (req, res) => {
     };
   });
 
-  if (hideEmpty) rows = rows.filter((r) => MONEY_FIELDS.some((f) => r[f]));
+  const rows = allRows.filter((r) => r.ofa_backlog || r.fab_backlog);
 
   const counts = { all: rows.length, active: 0, hold: 0, cancelled: 0, completed: 0 };
   for (const r of rows) counts[r.status] = (counts[r.status] || 0) + 1;

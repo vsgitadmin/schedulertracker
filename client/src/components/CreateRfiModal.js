@@ -5,20 +5,17 @@ import { fmtDateLong } from "../lib/projectLifecycle";
 
 // "Connection Design Query" is internal (to the connection engineer): no
 // addressee, and kept off the weekly status report (server-side).
-const CONNECTION_DESIGN_TYPE = "Connection Design Query";
-const RFI_TYPES = ["RFI", "Clarification", "BFA Clarification", "Field Verification", "GC to Verify", "Technical Query", CONNECTION_DESIGN_TYPE, "Other"];
-const RFI_ADDRESSEES = ["Fabricator", "EOR / Architect", "GC", "Other Trades (Deck / Joist / Others)"];
+export const CONNECTION_DESIGN_TYPE = "Connection Design Query";
+export const RFI_TYPES = ["RFI", "Clarification", "BFA Clarification", "Technical Query", CONNECTION_DESIGN_TYPE, "Other"];
+export const RFI_ADDRESSEES = ["Fabricator", "EOR / Architect", "GC", "Other Trades (Deck / Joist / Others)"];
 // Quick picks for the free-text Status field — anything else can be typed.
-const RFI_STATUS_SUGGESTIONS = ["Open", "Awaiting Response", "Partially Answered", "Under Review", "On Hold", "Closed"];
+export const RFI_STATUS_SUGGESTIONS = ["Open", "Awaiting Response", "Partially Answered", "Under Review", "On Hold", "Closed"];
 // Internal = questions for the admins: an admin enters each response and marks the
 // question Closed (stored as its response received date). Mirrors server/src/routes/rfis.js.
-const INTERNAL_SCOPE = "Internal";
-const RFI_SCOPES = ["External", INTERNAL_SCOPE];
+export const INTERNAL_SCOPE = "Internal";
+export const RFI_SCOPES = ["External", INTERNAL_SCOPE];
 
-/** Open questions first, closed (response received) ones at the bottom — each group keeps its order. */
-const closedLast = (questions) => [...questions.filter((q) => !q.response_received_date), ...questions.filter((q) => q.response_received_date)];
-
-// Stable React keys for question cards, since Internal RFIs reorder them.
+// Stable React keys for question cards.
 let questionKeySeq = 0;
 const newQuestionKey = () => `q${++questionKeySeq}`;
 
@@ -57,9 +54,14 @@ function emptyForm() {
 
 /** Matches the reference design: a plain white card (not the app's usual
  * navy-header Modal) with an icon+title+subtitle header — same pattern as
- * CreateChangeOrderModal.js. Doubles as the Edit modal via `initial`. */
-export default function CreateRfiModal({ open, onClose, onSubmit, submitting, initial, submissionOptions = [], canAnswerInternal = false }) {
+ * CreateChangeOrderModal.js. Doubles as the Edit modal via `initial`.
+ * `approveOnSave` (admin editing an RFI that awaits approval): saving also approves it. */
+/** `onCreateAndMarkup(form)` (create mode): the footer's Mark Up button creates the RFI, then the
+ * parent opens its Mark Up workspace — same as CreateChangeOrderModal. */
+export default function CreateRfiModal({ open, onClose, onSubmit, submitting, initial, submissionOptions = [], canAnswerInternal = false, approveOnSave = false, onCreateAndMarkup }) {
   const [form, setForm] = useState(emptyForm);
+  const [markupBusy, setMarkupBusy] = useState(false);
+  const formRef = useRef(null);
   const [linkQuery, setLinkQuery] = useState("");
   const [linkOpen, setLinkOpen] = useState(false);
   const linkWrapRef = useRef(null);
@@ -77,7 +79,7 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
             title: initial.title || "",
             questions:
               initial.questions && initial.questions.length
-                ? initial.questions.map((q) => ({ key: q.id || newQuestionKey(), id: q.id, text: q.text || "", answer: q.answer || "", response_received_date: q.response_received_date || "", answered_by: q.answered_by || "", answered_by_admin: !!q.answered_by_admin }))
+                ? initial.questions.map((q) => ({ key: q.id || newQuestionKey(), id: q.id, text: q.text || "", answer: q.answer || "", response_received_date: q.response_received_date || "", answered_by: q.answered_by || "", answered_by_admin: !!q.answered_by_admin, sent_external: !!q.sent_external }))
                 : [emptyQuestion()],
             date: initial.date || todayISO(),
             expected_response_date: initial.expected_response_date || todayISO(),
@@ -105,6 +107,17 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
     onSubmit(form);
   }
 
+  /** Create the RFI (form must be valid), then the parent opens Mark Up on it. */
+  async function createAndMarkup() {
+    if (!formRef.current?.reportValidity()) return;
+    setMarkupBusy(true);
+    try {
+      await onCreateAndMarkup(form);
+    } finally {
+      setMarkupBusy(false);
+    }
+  }
+
   const linkedIds = form.linked_submission_ids || [];
   const linkedSubmissions = linkedIds.map((id) => submissionOptions.find((s) => String(s.id) === String(id)) || { id, submission_name: "", percentage: null, status: "", tag: "" });
   const linkQueryLower = linkQuery.trim().toLowerCase();
@@ -128,28 +141,15 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
   // everyone else (the server keeps its stored answer — rfis.js canChangeAnswer).
   const adminLocked = (q) => !!q.answered_by_admin && !canAnswerInternal;
 
-  /** Answered (Internal: closed) questions sit at the bottom, so their numbers follow the new order —
-   * same order the server saves (rfis.js orderAnsweredLast). */
-  const ordered = (_f, questions) => closedLast(questions);
-
-  /** External cards re-sort when their answer/date field loses focus, not on each keystroke,
-   * so a card doesn't jump away while its date is still being typed. */
-  function reorderQuestions() {
-    setForm((f) => ({ ...f, questions: ordered(f, f.questions) }));
-  }
-
   function updateQuestion(idx, patch) {
     setForm((f) => ({ ...f, questions: f.questions.map((q, i) => (i === idx ? { ...q, ...patch } : q)) }));
   }
 
-  /** Internal RFIs: an admin's Open/Closed tick — closing needs a response, and moves the question to the bottom. */
+  /** Internal RFIs: an admin's Open/Closed tick — closing needs a response. The question stays in place. */
   function setQuestionClosed(idx, closed) {
     setForm((f) => ({
       ...f,
-      questions: ordered(
-        f,
-        f.questions.map((q, i) => (i === idx ? { ...q, response_received_date: closed ? q.response_received_date || todayISO() : "" } : q))
-      ),
+      questions: f.questions.map((q, i) => (i === idx ? { ...q, response_received_date: closed ? q.response_received_date || todayISO() : "" } : q)),
     }));
   }
 
@@ -159,20 +159,16 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
       const questions = f.questions.map((q, i) =>
         i === idx ? { ...q, answer, ...(answer.trim() ? {} : { response_received_date: "" }) } : q
       );
-      return { ...f, questions: ordered(f, questions) };
+      return { ...f, questions };
     });
   }
 
   function setScope(scope) {
-    setForm((f) => {
-      const next = { ...f, scope, addressed_to: scope === INTERNAL_SCOPE ? "" : f.addressed_to };
-      return { ...next, questions: ordered(next, f.questions) };
-    });
+    setForm((f) => ({ ...f, scope, addressed_to: scope === INTERNAL_SCOPE ? "" : f.addressed_to }));
   }
 
   function addQuestion() {
-    // A new (unanswered) question goes above the answered ones.
-    setForm((f) => ({ ...f, questions: ordered(f, [...f.questions, emptyQuestion()]) }));
+    setForm((f) => ({ ...f, questions: [...f.questions, emptyQuestion()] }));
   }
 
   function removeQuestion(idx) {
@@ -194,10 +190,10 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
             <i className="bi bi-x-lg" />
           </button>
         </div>
-        <form onSubmit={handleSubmit}>
+        <form ref={formRef} onSubmit={handleSubmit}>
           <div className="st-modal-body">
             <div className="row g-3">
-              <div className="col-2">
+              <div className="col-6 col-md-4 col-xl-2">
                 <label className="form-label small fw-bold">Internal / External</label>
                 <select className="form-select" value={form.scope} onChange={(e) => setScope(e.target.value)}>
                   {RFI_SCOPES.map((s) => (
@@ -207,7 +203,7 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                   ))}
                 </select>
               </div>
-              <div className="col-2">
+              <div className="col-6 col-md-4 col-xl-2">
                 <label className="form-label small fw-bold">Type</label>
                 <select
                   className="form-select"
@@ -220,14 +216,15 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                     }))
                   }
                 >
-                  {RFI_TYPES.map((t) => (
+                  {/* An older RFI saved as a type no longer offered (Field Verification / GC to Verify) keeps it. */}
+                  {(RFI_TYPES.includes(form.type) || !form.type ? RFI_TYPES : [...RFI_TYPES, form.type]).map((t) => (
                     <option key={t} value={t}>
                       {t}
                     </option>
                   ))}
                 </select>
               </div>
-              <div className="col-2">
+              <div className="col-6 col-md-4 col-xl-2">
                 <label className="form-label small fw-bold">Addressed To</label>
                 {isInternal ? (
                   <input className="form-control" value="Admin (internal)" disabled readOnly />
@@ -248,7 +245,7 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                   </select>
                 )}
               </div>
-              <div className="col-2">
+              <div className="col-6 col-md-4 col-xl-2">
                 <label className="form-label small fw-bold">RFI Number</label>
                 <input
                   type="text"
@@ -258,7 +255,7 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                   onChange={(e) => setForm((f) => ({ ...f, rfi_number: e.target.value }))}
                 />
               </div>
-              <div className="col-4">
+              <div className="col-12 col-md-8 col-xl-4">
                 <label className="form-label small fw-bold">
                   Title <span className="text-danger">*</span>
                 </label>
@@ -278,15 +275,18 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                 <div className="rfi-questions-form-hint">
                   {isInternal
                     ? canAnswerInternal
-                      ? "Internal questions for the admins — enter a response, then tick Closed. Closed questions move to the bottom."
+                      ? "Internal questions for the admins — enter a response, then tick Closed."
                       : "Internal questions go to the admins — an admin responds and closes each one."
                     : "Add each item you need clarified — every question tracks its own response date."}
                 </div>
                 <div className="rfi-question-form-list">
-                  {form.questions.map((q, idx) => (
-                    <div className={`rfi-question-form-card${q.response_received_date ? " rfi-question-form-card-received" : ""}`} key={q.key || idx}>
+                  {form.questions.map((q, idx) => {
+                    // Closed without a response when the Internal RFI was approved — it went to the External RFI.
+                    const qDone = !!q.response_received_date && !q.sent_external;
+                    return (
+                    <div className={`rfi-question-form-card${qDone ? " rfi-question-form-card-received" : ""}`} key={q.key || idx}>
                       <div className="rfi-question-form-head">
-                        <span className={`rfi-question-badge${q.response_received_date ? " rfi-question-badge-received" : ""}`}>Q{idx + 1}</span>
+                        <span className={`rfi-question-badge${qDone ? " rfi-question-badge-received" : ""}`}>Q{idx + 1}</span>
                         {form.questions.length > 1 && (
                           <button
                             type="button"
@@ -306,7 +306,9 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                         <>
                           <div className="rfi-question-answer-field">
                             <label className="rfi-question-answer-label">Response</label>
-                            {canAnswerInternal ? (
+                            {q.sent_external ? (
+                              <div className="rfi-internal-answer-readonly text-muted">No internal response — sent to the client on the External RFI.</div>
+                            ) : canAnswerInternal ? (
                               <textarea
                                 className="form-control" rows={2} placeholder="Admin's response…" value={q.answer}
                                 onChange={(e) => updateInternalAnswer(idx, e.target.value)}
@@ -318,7 +320,11 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                             )}
                           </div>
                           <div className="rfi-question-form-footer">
-                            {canAnswerInternal ? (
+                            {q.sent_external ? (
+                              <span className="co-chip" title="Sent to the client on the External RFI">
+                                <i className="bi bi-box-arrow-up-right" /> External
+                              </span>
+                            ) : canAnswerInternal ? (
                               <div className="form-check form-switch mb-0" title={!q.answer.trim() && !q.response_received_date ? "Enter a response first" : undefined}>
                                 <input
                                   className="form-check-input"
@@ -339,7 +345,9 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                               </span>
                             )}
                             {q.response_received_date && (
-                              <span className="small text-muted ms-auto">Closed on {fmtDateLong(q.response_received_date)}</span>
+                              <span className="small text-muted ms-auto">
+                                {q.sent_external ? "Sent on" : "Closed on"} {fmtDateLong(q.response_received_date)}
+                              </span>
                             )}
                           </div>
                         </>
@@ -357,7 +365,6 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                           onChange={(e) =>
                             updateQuestion(idx, { answer: e.target.value, ...(e.target.value.trim() ? {} : { response_received_date: "" }) })
                           }
-                          onBlur={reorderQuestions}
                         />
                       </div>
                       <div className="rfi-question-form-footer">
@@ -381,13 +388,13 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                               : undefined
                           }
                           onChange={(e) => updateQuestion(idx, { response_received_date: e.target.value })}
-                          onBlur={reorderQuestions}
                         />
                       </div>
                       </>
                       )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
                 <button type="button" className="rfi-add-question-btn" onClick={addQuestion}>
                   <i className="bi bi-plus-lg" /> Add Question
@@ -465,7 +472,7 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                   </div>
                 )}
               </div>
-              <div className="col-6">
+              <div className="col-12 col-sm-6">
                 <label className="form-label small fw-bold">
                   Date <span className="text-danger">*</span>
                 </label>
@@ -477,7 +484,7 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
                   onChange={(e) => setForm((f) => ({ ...f, date: e.target.value }))}
                 />
               </div>
-              <div className="col-6">
+              <div className="col-12 col-sm-6">
                 <label className="form-label small fw-bold">
                   Expected Response Date <span className="text-danger">*</span>
                 </label>
@@ -510,11 +517,22 @@ export default function CreateRfiModal({ open, onClose, onSubmit, submitting, in
             </div>
           </div>
           <div className="st-modal-footer">
+            {!isEdit && onCreateAndMarkup && (
+              <button
+                type="button"
+                className="btn btn-outline-danger rfi-markup-btn me-auto"
+                onClick={createAndMarkup}
+                disabled={submitting || markupBusy}
+                title={`Create this ${form.type || "RFI"}, then connect its questions to the drawings`}
+              >
+                {markupBusy ? <span className="spinner-border spinner-border-sm" /> : <i className="bi bi-pencil-square" />} Mark Up
+              </button>
+            )}
             <button type="button" className="btn btn-secondary" onClick={onClose}>
               Cancel
             </button>
-            <button type="submit" className="btn btn-rfi-orange" disabled={submitting}>
-              {isEdit ? "Save Changes" : "Create RFI"}
+            <button type="submit" className="btn btn-rfi-orange" disabled={submitting || markupBusy}>
+              {!isEdit ? "Create RFI" : approveOnSave ? "Save and Approve" : "Save Changes"}
             </button>
           </div>
         </form>

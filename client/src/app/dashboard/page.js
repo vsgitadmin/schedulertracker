@@ -8,6 +8,7 @@ import Modal from "../../components/Modal";
 import TargetTrendChart, { targetStatus } from "../../components/TargetTrendChart";
 import { useDashboardProjects, useDashboardSummary, useTeamTargets } from "../../hooks/useDashboard";
 import { useAuth } from "../../lib/AuthContext";
+import { isAdminView, isReviewer } from "../../lib/roles";
 
 const STAGES = [
   { key: "ifa", label: "IFA Progress", name: "Issued for Approval" },
@@ -135,8 +136,8 @@ function DashboardContent() {
 
       {!error && summary && !noProjects && (
         <div className={`pd-body${isFetching ? " is-fetching" : ""}`}>
-          {isAll && ["admin", "management", "team_lead"].includes(user?.role) && (
-            <TeamTargets isAdmin={user.role === "admin"} showAmounts={user.role === "admin"} />
+          {isAll && (isAdminView(user) || ["management", "team_lead"].includes(user?.role)) && (
+            <TeamTargets canOpenReport={isAdminView(user) && !isReviewer(user)} showAmounts={isAdminView(user)} />
           )}
 
           <KpiRow counts={summary.submissions.counts} />
@@ -586,6 +587,12 @@ function TargetNode({ node, collapsed, onToggle, onSelect, showAmounts }) {
   );
 }
 
+/** All Schedules vs Tentative donut: submissions with a fixed date vs those marked "Tentative Date" (the records table's yellow tint). */
+const SCHEDULE_SLICES = [
+  { key: "fixed", label: "Fixed Date", color: "#2563eb" },
+  { key: "tentative", label: "Tentative", color: "#eab308" },
+];
+
 /**
  * One person's period against their target. The donut splits the target in
  * dollars: Completed is the achieved value, Yet to Complete the value of their
@@ -606,13 +613,16 @@ function TargetDetailModal({ row: r, label, from, to, onClose, showAmounts }) {
   const toBonus = (r.bonus_amount || 0) - r.completed_value;
   // Non-admins: every pie figure as a share of the target instead of dollars.
   const pctOfTarget = (v) => (r.target_amount > 0 ? `${Math.round((v / r.target_amount) * 100)}%` : "0%");
+  // All Schedules vs Tentative: the period's submissions by count, split by the "Tentative Date" flag.
+  const tentativeCount = r.tentative_submissions || 0;
+  const fixedCount = Math.max(0, r.submissions - tentativeCount);
   const statusBadge = (
     <span className={`ttc-status is-${status.key}`}><i className={`bi ${status.icon}`} /> {status.label}</span>
   );
   return (
     <Modal open onClose={onClose} title={`${r.team} · ${label}`} maxWidth={1180}>
       <div className={`pd pd-td tone-${targetTone(share)}`}>
-        {/* Row 1: who they are, the four figures (2 × 2) and progress on the left; the breakdown donut on the right. */}
+        {/* Row 1: who they are, the four figures (2 × 2) and progress; then the breakdown and tentative donuts. */}
         <div className="pd-td-panels">
           <div className="pd-td-summary">
             <div className="pd-td-who">
@@ -670,6 +680,23 @@ function TargetDetailModal({ row: r, label, from, to, onClose, showAmounts }) {
               stage={{ completed: r.completed_value, yet_to_complete: yetToComplete, yet_to_schedule: yetToSchedule }}
             />
           </div>
+
+          <div className="pd-td-panel">
+            <div className="pd-card-title">All Schedules vs Tentative</div>
+            <div className="pd-card-sub mb-3">
+              {tentativeCount} of {r.submissions} schedule{r.submissions === 1 ? "" : "s"} tentative
+              {showAmounts && r.tentative_value > 0 ? ` · ${usd.format(r.tentative_value)}` : ""}
+            </div>
+            <ProgressPieChart
+              bare
+              title={`${r.team} all schedules vs tentative`}
+              format={(v) => String(v)}
+              slices={SCHEDULE_SLICES}
+              center={{ label: "All Schedules", value: r.submissions }}
+              totalRow
+              stage={{ fixed: fixedCount, tentative: tentativeCount }}
+            />
+          </div>
         </div>
 
         {/* Row 2: the trend across the full width (in % of target for non-admins). */}
@@ -698,7 +725,7 @@ function TargetDetailModal({ row: r, label, from, to, onClose, showAmounts }) {
  * with their completed value against the target summed over the period (the
  * same figures as the Target report). From GET /api/targets/summary.
  */
-function TeamTargets({ isAdmin, showAmounts }) {
+function TeamTargets({ canOpenReport, showAmounts }) {
   const [period, setPeriod] = useState(() => {
     const now = thisMonth();
     return { mode: "month", start: now, from: now, to: now };
@@ -792,7 +819,7 @@ function TeamTargets({ isAdmin, showAmounts }) {
               })()}
             </div>
           )}
-          {isAdmin && (
+          {canOpenReport && (
             <a href="/targets" className="pd-link pd-tt-report" title="Open the Target report" aria-label="Open the Target report"><i className="bi bi-box-arrow-up-right" /></a>
           )}
         </div>

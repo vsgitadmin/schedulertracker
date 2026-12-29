@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api } from "../lib/api";
+import { useNavLink } from "../lib/useNavLink";
 
 const POLL_MS = 300000; // 5 minutes, matches base.html's _initNotifPermission()
 const FIRST_POLL_MS = 2000;
@@ -20,6 +21,7 @@ function localDayKey() {
  * `remindersOnly` (team leads) skips the team-activity bell and its polling —
  * /notifications is admin/management only — and shows just the alarm icon. */
 export default function NotificationBell({ remindersOnly = false }) {
+  const { navLink } = useNavLink();
   const [count, setCount] = useState(0);
   const [reminderCount, setReminderCount] = useState(0);
   const shownIds = useRef(new Set());
@@ -47,16 +49,18 @@ export default function NotificationBell({ remindersOnly = false }) {
 
     // `data` is GET /reminders — the badge matches the Reminders page's tab
     // counts: RFI Reminder and Pending Fab rows planned for today or later
-    // (past-dated ones sit behind "Show previous" there), plus RFI Approval and
+    // (past-dated ones sit behind "Show previous" there), plus RFI Approval, Email Approval and
     // CO Client Approval rows (admins only). Only RFI Reminder rows (submissions due soon with a pending
     // RFI) fire browser notifications.
     function processReminders(data) {
       const reminders = data?.rfi || [];
       const currentRfi = reminders.filter((r) => r.days_until_due >= 0);
-      const currentFab = (data?.fab || []).filter((r) => r.days_overdue <= 0);
+      const currentFab = data?.fab || [];
       const approval = data?.approval || [];
+      const emailApproval = data?.email_approval || []; // RFI emails waiting for an admin
       const coApproval = data?.co_approval || [];
-      setReminderCount(currentRfi.length + currentFab.length + approval.length + coApproval.length);
+      const coResponse = data?.co_response || []; // COs the client rejected / asked to revise
+      setReminderCount(currentRfi.length + currentFab.length + approval.length + emailApproval.length + coApproval.length + coResponse.length);
       // Don't mark anything as notified until the browser can actually show it.
       if (!reminders.length || !canNotify()) return;
 
@@ -97,7 +101,7 @@ export default function NotificationBell({ remindersOnly = false }) {
       for (const item of latest || []) {
         if (shownIds.current.has(item.id)) continue;
         shownIds.current.add(item.id);
-        showBrowserNotif(item.title, item.body, `st-notif-${item.id}`);
+        showBrowserNotif(item.title, item.body, `st-notif-${item.id}`, item.href || "/notifications");
       }
       try {
         sessionStorage.setItem("_notif_shown", [...shownIds.current].slice(-50).join(","));
@@ -147,7 +151,7 @@ export default function NotificationBell({ remindersOnly = false }) {
 
   return (
     <>
-      <a href="/reminders" className="position-relative text-light" title={`Reminders${reminderCount ? ` — ${reminderCount} pending reminder(s) from today on` : ""}`}>
+      <a {...navLink("/reminders")} className="position-relative text-light" title={`Reminders${reminderCount ? ` — ${reminderCount} pending reminder(s) from today on` : ""}`}>
         <i className="bi bi-alarm-fill fs-5" />
         {reminderCount > 0 && (
           <span className="position-absolute badge rounded-pill bg-warning text-dark" style={{ top: -6, right: -10, fontSize: "0.65rem" }}>
@@ -156,7 +160,7 @@ export default function NotificationBell({ remindersOnly = false }) {
         )}
       </a>
       {!remindersOnly && (
-        <a href="/notifications" className="position-relative text-light" title="Notifications">
+        <a {...navLink("/notifications")} className="position-relative text-light" title="Notifications">
           <i className="bi bi-bell-fill fs-5" />
           {count > 0 && (
             <span className="position-absolute badge rounded-pill bg-danger" style={{ top: -6, right: -10, fontSize: "0.65rem" }}>

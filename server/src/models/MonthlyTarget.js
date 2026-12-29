@@ -12,7 +12,9 @@ const monthlyTargetSchema = new mongoose.Schema({
   month: { type: String, required: true }, // "YYYY-MM"
   targetAmount: { type: Number, required: true },
   bonusAmount: { type: Number, required: true },
-});
+},
+  { timestamps: true } // createdAt / updatedAt, kept by Mongoose on every write
+);
 
 monthlyTargetSchema.index({ team: 1, month: 1 }, { unique: true });
 

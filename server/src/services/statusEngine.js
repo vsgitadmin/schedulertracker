@@ -99,6 +99,15 @@ function computeStatus(dueDate, stored = "") {
   return { status: `ON TRACK (${delta}d)`, tag: "ontrack" };
 }
 
+/**
+ * A stored submission's live status. A "Tentative Date" one has no fixed date yet, so
+ * it's treated as having no due date (NO DUE DATE) even if it still carries dates saved
+ * before it was made tentative — new saves clear them (routes/records.js).
+ */
+function rowStatus(row) {
+  return computeStatus(row.tentativeDate ? null : row.dueDate, row.status);
+}
+
 /** Status string to store when a record is marked COMPLETED. */
 /**
  * Status for a record completed on `completedOn` (default today) — overdue
@@ -139,6 +148,7 @@ module.exports = {
   fmtDateOnlyISO,
   fmtDateTime,
   computeStatus,
+  rowStatus,
   resolveCompleteStatus,
   completedAtNow,
 };

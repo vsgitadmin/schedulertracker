@@ -1,16 +1,15 @@
 "use client";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
 
 /**
  * Per-project OFA/FAB value, invoiced and backlog (routes/projectDashboard.js).
- * hideEmpty is applied server-side so `counts` matches the returned list.
+ * Projects with no backlog left to invoice are excluded server-side.
  */
-export function useProjectDashboard({ enabled = true, hideEmpty = false } = {}) {
+export function useProjectDashboard({ enabled = true } = {}) {
   return useQuery({
-    queryKey: ["project-dashboard", { hideEmpty }],
-    queryFn: () => api.get("/project-dashboard", hideEmpty ? { hideEmpty: 1 } : undefined),
-    placeholderData: keepPreviousData,
+    queryKey: ["project-dashboard"],
+    queryFn: () => api.get("/project-dashboard"),
     enabled,
   });
 }

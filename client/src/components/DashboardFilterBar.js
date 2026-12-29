@@ -23,19 +23,19 @@ export default function DashboardFilterBar({ filters, onChange, options, dateLab
   return (
     <>
       <div className="row g-2 mb-2">
-        <div className="col-md-3">
+        <div className="col-6 col-md-4 col-xl-3">
           <label className="form-label small mb-1">Project</label>
           {picker("project", project, options.projects || [], "All projects")}
         </div>
-        <div className="col-md-3">
+        <div className="col-6 col-md-4 col-xl-3">
           <label className="form-label small mb-1">Client</label>
           {picker("client", client, options.clients || [], "All clients")}
         </div>
-        <div className="col-md-2">
+        <div className="col-6 col-md-4 col-xl-2">
           <label className="form-label small mb-1">Team</label>
           {picker("team", team, options.teams || [], "All teams")}
         </div>
-        <div className="col-md-4">
+        <div className="col-12 col-xl-4">
           <label className="form-label small mb-1">Search</label>
           <input className="form-control" value={search} onChange={(e) => onChange({ search: e.target.value })} placeholder={searchPlaceholder} />
         </div>
@@ -44,7 +44,7 @@ export default function DashboardFilterBar({ filters, onChange, options, dateLab
       <div className="d-flex flex-wrap align-items-end justify-content-between gap-2 mb-3">
         <div className="d-flex flex-wrap align-items-end gap-3">
         <div>
-          <label className="form-label small mb-1">{dateLabel}</label>
+          <label className="form-label small mb-1 d-block">{dateLabel}</label>
           <div className={`date-range-inline${dateFrom || dateTo ? " active" : ""}`}>
             <i className="bi bi-calendar3 date-range-icon" />
             <input type="date" className="date-range-input" value={dateFrom} onChange={(e) => onChange({ dateFrom: e.target.value })} aria-label="From date" />

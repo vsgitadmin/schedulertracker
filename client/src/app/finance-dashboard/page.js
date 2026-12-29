@@ -1,7 +1,9 @@
 "use client";
+import { PageSkeleton } from "../../components/Skeleton";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import AppLayout from "../../components/AppLayout";
+import { HomeWelcome } from "../../components/WelcomeScreen";
 import PageHero from "../../components/PageHero";
 import StatPill from "../../components/StatPill";
 import Modal from "../../components/Modal";
@@ -15,6 +17,7 @@ import { useAuth } from "../../lib/AuthContext";
 import { useFinanceSubmissions, useSetInvoiceNumber } from "../../hooks/useFinanceDashboard";
 import { ApiError } from "../../lib/api";
 import { useToast } from "../../lib/ToastContext";
+import { isAdminView, isReviewer } from "../../lib/roles";
 
 const STATUS_FILTERS = [
   { key: "all", label: "All Released", color: undefined, count: (s) => s.total },
@@ -38,7 +41,8 @@ export default function FinanceDashboardPage() {
   const { user, loading } = useAuth();
   const router = useRouter();
   const toast = useToast();
-  const canSeeDashboard = !!user && ["admin", "finance"].includes(user.role);
+  const canSeeDashboard = isAdminView(user) || user?.role === "finance";
+  const canEditInvoice = canSeeDashboard && !isReviewer(user);
 
   useEffect(() => {
     if (loading) return;
@@ -98,15 +102,22 @@ export default function FinanceDashboardPage() {
     }
   }
 
+  // Finance users land here instead of the home page, so the welcome screen shows here too.
+  // It stays the first child in both returns, so it keeps its state while the page loads.
+  const welcome = <HomeWelcome user={user} authLoading={loading} />;
+
   if (loading || !user || !canSeeDashboard) {
     return (
-      <div className="d-flex justify-content-center align-items-center" style={{ height: "100vh" }}>
-        <div className="spinner-border text-secondary" role="status" />
-      </div>
+      <>
+        {welcome}
+        <PageSkeleton />
+      </>
     );
   }
 
   return (
+    <>
+    {welcome}
     <AppLayout>
       <PageHero
         theme="navy"
@@ -115,7 +126,7 @@ export default function FinanceDashboardPage() {
         meta="Invoice released submissions and change orders across all projects — enter invoice numbers"
       />
 
-      <div className="d-flex flex-wrap gap-3 mb-3">
+      <div className="stats-bar">
         {STATUS_FILTERS.map((f) => (
           <StatPill
             key={f.key}
@@ -153,7 +164,7 @@ export default function FinanceDashboardPage() {
       </DashboardFilterBar>
 
       <div className="table-wrap theme-navyblue">
-        <table className="table table-hover align-middle mb-0">
+        <table className="table table-hover align-middle mb-0 dash-table">
           <thead>
             <tr>
               <th style={{ width: 56 }}>Sl No</th>
@@ -168,7 +179,7 @@ export default function FinanceDashboardPage() {
               <SortableTh field="percentage" sortBy={sortBy} sortDir={sortDir} onSort={handleSort}>%</SortableTh>
               <SortableTh field="amount" sortBy={sortBy} sortDir={sortDir} onSort={handleSort}>Amount</SortableTh>
               <SortableTh field="invoice_number" sortBy={sortBy} sortDir={sortDir} onSort={handleSort}>Invoice Released</SortableTh>
-              <th></th>
+              {canEditInvoice && <th></th>}
             </tr>
           </thead>
           <tbody>
@@ -176,9 +187,9 @@ export default function FinanceDashboardPage() {
               <tr key={r.id} style={{ "--bs-table-bg": i % 2 ? "#f1f3f5" : "#ffffff" }}>
                 <td className="text-muted">{((data?.page || page) - 1) * (data?.page_size || 20) + i + 1}</td>
                 <td><SubmissionId row={r} /></td>
-                <td><a href={`/projects/${encodeURIComponent(r.project)}`}>{r.project}</a></td>
-                <td className="fw-semibold">{r.submission_name}</td>
-                <td>{r.client || "—"}</td>
+                <td className="dash-col-text"><a href={`/projects/${encodeURIComponent(r.project)}`}>{r.project}</a></td>
+                <td className="fw-semibold dash-col-text">{r.submission_name}</td>
+                <td className="dash-col-text">{r.client || "—"}</td>
                 <td>{r.submission_type || "—"}</td>
                 <td>{r.team || "—"}</td>
                 <td className="text-nowrap">{r.due_date || "—"}</td>
@@ -186,7 +197,7 @@ export default function FinanceDashboardPage() {
                 <td>{r.percentage == null ? "—" : `${Number(r.percentage)}%`}</td>
                 <AmountCell value={r.amount} stage={r.billing_stage} currency={r.currency} />
                 <td><InvoiceReleasedCell row={r} showInvoiceNumber /></td>
-                <td className="text-nowrap">
+                {canEditInvoice && <td className="text-nowrap">
                   {r.invoice_number ? (
                     <button className="btn btn-sm btn-outline-secondary" onClick={() => setEditTarget(r)} title="Edit invoice number">
                       <i className="bi bi-pencil" /> Edit Invoice #
@@ -196,12 +207,12 @@ export default function FinanceDashboardPage() {
                       <i className="bi bi-receipt" /> Enter Invoice #
                     </button>
                   )}
-                </td>
+                </td>}
               </tr>
             ))}
             {!rows.length && !isFetching && (
               <tr>
-                <td colSpan={13}className="text-center text-muted py-4">Nothing released to finance matches this filter.</td>
+                <td colSpan={canEditInvoice ? 13 : 12} className="text-center text-muted py-4">Nothing released to finance matches this filter.</td>
               </tr>
             )}
           </tbody>
@@ -212,6 +223,7 @@ export default function FinanceDashboardPage() {
 
       <InvoiceNumberModal row={editTarget} saving={setInvoiceNumber.isPending} onClose={() => setEditTarget(null)} onSave={saveInvoiceNumber} />
     </AppLayout>
+    </>
   );
 }
 

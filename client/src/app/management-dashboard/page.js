@@ -1,4 +1,5 @@
 "use client";
+import { PageSkeleton } from "../../components/Skeleton";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import AppLayout from "../../components/AppLayout";
@@ -16,6 +17,7 @@ import { useToast } from "../../lib/ToastContext";
 import AmountCell, { formatUsd } from "../../components/AmountCell";
 import InvoiceReleasedCell from "../../components/InvoiceReleasedCell";
 import UnbilledByPersonTable from "../../components/UnbilledByPersonTable";
+import { isAdminView } from "../../lib/roles";
 
 const STATUS_FILTERS = [
   { key: "all", label: "All Billable", color: undefined, count: (s) => s.total },
@@ -26,15 +28,15 @@ const STATUS_FILTERS = [
 /**
  * Management Dashboard — every billable submission across every project.
  * Admins confirm a submission as Invoice Released, which hands it to the
- * Finance Dashboard for an invoice number. Admin only (server enforces the same).
+ * Finance Dashboard for an invoice number. Admin only, plus reviewers view only (server enforces the same).
  */
 export default function ManagementDashboardPage() {
   const { user, loading } = useAuth();
   const router = useRouter();
   const toast = useToast();
 
-  const canSeeDashboard = user?.role === "admin";
-  const canRelease = canSeeDashboard;
+  const canSeeDashboard = isAdminView(user);
+  const canRelease = user?.role === "admin";
 
   useEffect(() => {
     if (loading) return;
@@ -133,9 +135,7 @@ export default function ManagementDashboardPage() {
 
   if (loading || !user || !canSeeDashboard) {
     return (
-      <div className="d-flex justify-content-center align-items-center" style={{ height: "100vh" }}>
-        <div className="spinner-border text-secondary" role="status" />
-      </div>
+      <PageSkeleton />
     );
   }
 
@@ -150,7 +150,7 @@ export default function ManagementDashboardPage() {
         meta="Completed billable submissions across all projects — confirm Invoice Released to send them to Finance"
       />
 
-      <div className="d-flex flex-wrap gap-3 mb-3">
+      <div className="stats-bar">
         {STATUS_FILTERS.map((f) => (
           <StatPill
             key={f.key}
@@ -192,7 +192,7 @@ export default function ManagementDashboardPage() {
       <UnbilledByPersonTable data={data?.unbilled} />
 
       {canRelease && selectedRows.length > 0 && (
-        <div className="alert alert-primary d-flex align-items-center justify-content-between py-2 mb-2">
+        <div className="alert alert-primary d-flex flex-wrap gap-2 align-items-center justify-content-between py-2 mb-2">
           <span>
             <strong>{selectedRows.length}</strong> submission{selectedRows.length === 1 ? "" : "s"} selected
           </span>
@@ -203,7 +203,7 @@ export default function ManagementDashboardPage() {
       )}
 
       <div className="table-wrap theme-navyblue">
-        <table className="table table-hover align-middle mb-0">
+        <table className="table table-hover align-middle mb-0 dash-table">
           <thead>
             <tr>
               {canRelease && (
@@ -252,9 +252,9 @@ export default function ManagementDashboardPage() {
                 )}
                 <td className="text-muted">{((data?.page || page) - 1) * (data?.page_size || 20) + i + 1}</td>
                 <td><SubmissionId row={r} link /></td>
-                <td><a href={`/projects/${encodeURIComponent(r.project)}`}>{r.project}</a></td>
-                <td className="fw-semibold">{r.submission_name}</td>
-                <td>{r.client || "—"}</td>
+                <td className="dash-col-text"><a href={`/projects/${encodeURIComponent(r.project)}`}>{r.project}</a></td>
+                <td className="fw-semibold dash-col-text">{r.submission_name}</td>
+                <td className="dash-col-text">{r.client || "—"}</td>
                 <td>{r.submission_type || "—"}</td>
                 <td>{r.team || "—"}</td>
                 <td className="text-nowrap">{r.due_date || "—"}</td>

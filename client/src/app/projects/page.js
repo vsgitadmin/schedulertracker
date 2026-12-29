@@ -70,10 +70,11 @@ function ClientCard({ name, projects, isUnassigned, open, canManage, onToggle, o
                   <a
                     className="pm-project-chip-link"
                     href={p.accessible ? `/projects/${encodeURIComponent(p.name)}` : `/no-access?project=${encodeURIComponent(p.name)}`}
-                    title="Open project"
+                    title={p.po_number ? `Open project · PO ${p.po_number}` : "Open project"}
                   >
                     <i className="bi bi-folder-fill" />
                     <span>{p.name}</span>
+                    {p.po_number && <small className="text-muted ms-1">PO {p.po_number}</small>}
                   </a>
                   {canManage && (
                     <span className="pm-project-chip-actions">
@@ -154,11 +155,11 @@ export default function ManageProjectsPage() {
   function groupMatches(groupName, projects) {
     if (!q) return true;
     if (groupName.toLowerCase().includes(q)) return true;
-    return projects.some((p) => p.name.toLowerCase().includes(q));
+    return projects.some((p) => (p.name.toLowerCase().includes(q) || (p.po_number || "").toLowerCase().includes(q)));
   }
   function visibleProjects(groupName, projects) {
     if (!q || groupName.toLowerCase().includes(q)) return projects;
-    return projects.filter((p) => p.name.toLowerCase().includes(q));
+    return projects.filter((p) => (p.name.toLowerCase().includes(q) || (p.po_number || "").toLowerCase().includes(q)));
   }
   // A search should always reveal its matches, even inside a card the user
   // collapsed earlier — collapse state only applies with no active search.
@@ -191,15 +192,15 @@ export default function ManageProjectsPage() {
     }
   }
 
-  async function handleSaveProject({ name, client, job_number, client_project_manager }) {
+  async function handleSaveProject({ name, client, job_number, client_project_manager, client_project_manager_email, po_number }) {
     const isEdit = !!projectModal?.initial;
     setBusy(true);
     try {
       if (isEdit) {
-        await api.post("/projects", { action: "edit", old_name: projectModal.initial.name, new_name: name, client_name: client, job_number, client_project_manager });
+        await api.post("/projects", { action: "edit", old_name: projectModal.initial.name, new_name: name, client_name: client, job_number, client_project_manager, client_project_manager_email, po_number });
         toast.success(`Project "${name}" updated.`);
       } else {
-        await api.post("/projects", { action: "add", project_name: name, client_name: client, job_number, client_project_manager });
+        await api.post("/projects", { action: "add", project_name: name, client_name: client, job_number, client_project_manager, client_project_manager_email, po_number });
         toast.success(`Project "${name}" added under "${client}".`);
       }
       setProjectModal(null);
@@ -252,7 +253,7 @@ export default function ManageProjectsPage() {
       <div className="pm-toolbar">
         <div className={`pm-input-icon${search ? " pm-clearable" : ""}`}>
           <i className="bi bi-search" />
-          <input className="form-control" placeholder="Search clients or projects…" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <input className="form-control" placeholder="Search clients, projects or PO numbers…" value={search} onChange={(e) => setSearch(e.target.value)} />
           {search && (
             <button type="button" className="pm-clear-btn" aria-label="Clear search" onClick={() => setSearch("")}>
               <i className="bi bi-x-circle-fill" />

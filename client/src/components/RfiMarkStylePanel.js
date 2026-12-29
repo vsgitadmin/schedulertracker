@@ -1,10 +1,11 @@
 "use client";
+import { isProfileShape, PROFILE_SHAPES, PROFILE_STYLE, profilePath } from "../lib/profileShapes";
 
 // Sizes (borderWidth, cloudSize, fontSize, lineWidth) are in "page units":
 // px at a 1000px-wide render, scaled with the page so a mark looks the same
 // at every zoom level. Mirrored server-side in rfis.js's parseMarkStyle.
-export const DEFAULT_MARK_STYLE = {
-  borderStyle: "cloud", // cloud | cloud-ellipse | rect | dashed | ellipse | ellipse-dashed
+const CLASSIC_MARK_STYLE = {
+  borderStyle: "cloud", // cloud | cloud-ellipse | rect | dashed | ellipse | ellipse-dashed | profile-* (lib/profileShapes.js)
   borderColor: "#ff0000",
   borderWidth: 2,
   cloudSize: 7,
@@ -25,7 +26,39 @@ export const DEFAULT_MARK_STYLE = {
   boxAnchor: "edge-center", // where it meets the box: edge-center | nearest | top | right | bottom | left | center
 };
 
-export const resolveMarkStyle = (style) => ({ ...DEFAULT_MARK_STYLE, ...(style || {}) });
+/** Style for new marks: the page-details stamp's colors (see PAGE_STAMP in rfiMarkupExport.js). */
+export const DEFAULT_MARK_STYLE = {
+  ...CLASSIC_MARK_STYLE,
+  borderColor: "#ff00ff",
+  fillColor: "#a9cdf5",
+  fillOpacity: 1, // exactly labelBg; the drawing still shows through (see fillMultiplies in rfiMarkupExport.js)
+  textColor: "#0000cc",
+  labelBg: "#a9cdf5",
+  labelBorder: "#ff00ff",
+  lineColor: "#213c61",
+};
+
+/** Fills in a saved style's missing keys — from the original red style, so marks made before
+ * the current defaults keep their look (their label border followed the line color). */
+export const resolveMarkStyle = (style) => {
+  const s = { ...CLASSIC_MARK_STYLE, ...(style || {}) };
+  return { ...s, labelBorder: s.labelBorder || (s.lineStyle === "none" ? s.borderColor : s.lineColor) };
+};
+
+/**
+ * The style change for picking a box shape. A profile brings its own look (red, thin black outline);
+ * going back to a box restores the standard box look, unless the colors were changed since.
+ */
+export function shapePatch(style, borderStyle) {
+  const was = isProfileShape(style.borderStyle);
+  const is = isProfileShape(borderStyle);
+  if (is && !was) return { borderStyle, ...PROFILE_STYLE };
+  const keys = Object.keys(PROFILE_STYLE);
+  if (was && !is && keys.every((k) => style[k] === PROFILE_STYLE[k])) {
+    return { borderStyle, ...Object.fromEntries(keys.map((k) => [k, DEFAULT_MARK_STYLE[k]])) };
+  }
+  return { borderStyle };
+}
 
 function Segmented({ value, options, onChange }) {
   return (
@@ -100,7 +133,10 @@ export default function RfiMarkStylePanel({
   onClose,
   lineCustomEnd = false,
   onResetLine = null,
+  onAddLine = null, // toggles "click where the new leader line should end"
+  addingLine = false,
   labelSection = "Question label", // "Point label" in a Change Order markup
+  editTips = true, // the drag/resize help; off for a client, who can restyle marks but not move them
 }) {
   const s = resolveMarkStyle(style);
   const set = (key) => (v) => onChange({ [key]: v });
@@ -123,7 +159,7 @@ export default function RfiMarkStylePanel({
       <Row label="Shape">
         <Segmented
           value={s.borderStyle}
-          onChange={set("borderStyle")}
+          onChange={(v) => onChange(shapePatch(s, v))}
           options={[
             ["cloud", "Cloud (rectangular)", "bi-cloud"],
             ["cloud-ellipse", "Cloud (oval)", "bi-cloud-fill"],
@@ -134,6 +170,28 @@ export default function RfiMarkStylePanel({
           ]}
         />
       </Row>
+      <div className="rfi-mk-style-row">
+        <span className="rfi-mk-style-label">Profile</span>
+        <span className="rfi-mk-style-control">
+          <span className="btn-group btn-group-sm rfi-mk-style-seg" role="group" aria-label="Profile shape">
+            {PROFILE_SHAPES.map(([v, label]) => (
+              <button
+                key={v}
+                type="button"
+                className={`btn rfi-mk-profile-btn ${s.borderStyle === v ? "active" : ""}`}
+                onClick={() => onChange(shapePatch(s, v))}
+                title={label}
+                aria-label={label}
+                aria-pressed={s.borderStyle === v}
+              >
+                <svg width="20" height="24" viewBox="0 0 20 24" aria-hidden="true">
+                  <path d={v === "profile-c" ? profilePath(v, 5, 2, 10, 20) : profilePath(v, 1, 2, 18, 20)} fill={PROFILE_STYLE.fillColor} stroke={PROFILE_STYLE.fillColor} strokeWidth="0.6" />
+                </svg>
+              </button>
+            ))}
+          </span>
+        </span>
+      </div>
       <Row label="Border color">
         <ColorInput value={s.borderColor} onChange={set("borderColor")} />
       </Row>
@@ -187,6 +245,9 @@ export default function RfiMarkStylePanel({
       </Row>
       <Row label="Background">
         <ColorInput value={s.labelBg} onChange={set("labelBg")} />
+      </Row>
+      <Row label="Border color">
+        <ColorInput value={s.labelBorder} onChange={set("labelBorder")} />
       </Row>
 
       <div className="rfi-mk-style-section">Connecting line</div>
@@ -253,16 +314,23 @@ export default function RfiMarkStylePanel({
           </Row>
         </>
       )}
+      {onAddLine && (
+        <button type="button" className={`btn btn-sm w-100 mb-2 ${addingLine ? "btn-primary" : "btn-outline-primary"}`} onClick={onAddLine} title="Shortcut: Q" aria-keyshortcuts="Q">
+          <i className="bi bi-node-plus" /> {addingLine ? "Click where the line should end… (Esc to cancel)" : "Add leader line (Q)"}
+        </button>
+      )}
       {onResetLine && (
         <button type="button" className="btn btn-sm btn-outline-secondary w-100 mb-2" onClick={onResetLine}>
           <i className="bi bi-slash-lg" /> Straighten &amp; reset line position
         </button>
       )}
-      <div className="rfi-mk-style-note">
-        Drag a label to move it; drag its blue corner square to resize the box (double-click the square to fit it back to the
+      {editTips && <div className="rfi-mk-style-note">
+        Drag a box or label to move it; drag its blue corner square to resize the box (double-click the square to fit it back to the
         text). With a mark selected, drag the blue handles (or the line itself) to move where the line meets the
-        box or to bend it; double-click a handle to reset it. The label border uses the line color.
-      </div>
+        box or to bend it; double-click a handle to reset it. Use Add leader line to
+        connect the same mark to more places. A line's end snaps onto any other line it comes close to;
+        hold Alt to place it freely.
+      </div>}
 
       <div className="rfi-mk-style-actions">
         {onMakeDefault && (

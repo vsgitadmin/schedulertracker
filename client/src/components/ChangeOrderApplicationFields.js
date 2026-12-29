@@ -3,7 +3,7 @@
 /**
  * The Change Order application details the app doesn't otherwise have (CC,
  * areas revised, description of contract change, contract documents, updated
- * shop drawings), shown inside CreateChangeOrderModal and printed on the PDF —
+ * shop drawings, detailed account), shown inside CreateChangeOrderModal and printed on the PDF —
  * see lib/changeOrderPdf.js. Every field is optional.
  *
  * Pre-fill: the saved details first; any field left blank there falls back to
@@ -13,7 +13,7 @@
  */
 
 const EMPTY_ROW = { text: "", date: "" };
-const TEXT_KEYS = ["customer", "attention", "cc", "project", "job_number", "from", "areas_revised", "description"];
+const TEXT_KEYS = ["customer", "attention", "cc", "project", "job_number", "from", "areas_revised", "description", "detailed_account"];
 
 const padRows = (rows, n = 2) => {
   const list = (rows || []).map((r) => ({ text: r?.text || "", date: r?.date || "" }));
@@ -27,6 +27,9 @@ export function applicationValues({ saved, defaults, notes, edits = {} }) {
   const fallback = { ...defaults, description: notes || "" };
   const values = {};
   for (const k of TEXT_KEYS) values[k] = edits[k] ?? (s[k] || fallback[k] || "");
+  // Attention is always the project's current Client Project Manager when one is
+  // set — not a name saved on the CO earlier (the field isn't editable in the form).
+  if (defaults?.attention) values.attention = defaults.attention;
   values.contract_docs = edits.contract_docs ?? padRows(s.contract_docs);
   values.shop_drawings = edits.shop_drawings ?? padRows(s.shop_drawings);
   return values;
@@ -101,8 +104,14 @@ export default function ChangeOrderApplicationFields({ values, onChange, coNumbe
           onChange={(rows) => onChange("shop_drawings", rows)}
         />
         <div className="col-12">
+          <label className="form-label small fw-bold">
+            Detailed Account <span className="co-optional-label">optional</span>
+          </label>
+          <textarea className="form-control" rows={4} maxLength={5000} placeholder="Leave blank to use the Description of Changes above" value={values.detailed_account} onChange={(e) => onChange("detailed_account", e.target.value)} />
+        </div>
+        <div className="col-12">
           <div className="small text-muted">
-            <i className="bi bi-info-circle" /> CO #, date, Description of Changes (Detailed Account), hours, rate and total come from the fields above.{creating && <strong> Download Application also creates Change Order{coNumber ? ` #${coNumber}` : ""}.</strong>}
+            <i className="bi bi-info-circle" /> CO #, date, hours, rate and total come from the fields above. If Detailed Account is blank, the Description of Changes is used.{creating && <strong> Download Application also creates Change Order{coNumber ? ` #${coNumber}` : ""}.</strong>}
           </div>
         </div>
       </div>

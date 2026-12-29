@@ -52,7 +52,7 @@ async function exportToExcel(filepath) {
   });
 
   for (const r of rows) {
-    const liveStatus = statusEngine.computeStatus(r.dueDate, r.status).status;
+    const liveStatus = statusEngine.rowStatus(r).status;
     const row = ws.addRow([
       r.legacyId,
       r.project,

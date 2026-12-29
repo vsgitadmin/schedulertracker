@@ -71,7 +71,7 @@ export default function DailyPopup({ username, role }) {
   const day3 = data.records.filter((r) => r.days_left >= 2);
 
   const scopeLabel =
-    role === "admin" || role === "management" ? "Showing all teams' deadlines" : "Showing your assigned deadlines only";
+    ["admin", "management", "reviewer"].includes(role) ? "Showing all teams' deadlines" : "Showing your assigned deadlines only";
 
   const sections = [
     { key: "overdue", items: overdue },

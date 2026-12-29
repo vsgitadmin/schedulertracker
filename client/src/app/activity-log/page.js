@@ -48,7 +48,7 @@ export default function ActivityLogPage() {
       </div>
 
       <div className="table-wrap">
-        <table className="table table-sm mb-0">
+        <table className="table table-sm mb-0 log-table activity-table">
           <thead><tr><th>Timestamp</th><th>User</th><th>Action</th><th>Detail</th></tr></thead>
           <tbody>
             {filtered.map((e, i) => (

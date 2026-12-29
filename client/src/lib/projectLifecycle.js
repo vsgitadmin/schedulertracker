@@ -37,6 +37,21 @@
 
 export const OFA_TYPES = new Set(["OFA", "REAPPROVAL", "FOR REVIEW"]);
 export const FAB_TYPES = new Set(["FAB", "FIELD USE", "REVISION"]);
+export const isFabType = (submissionType) => FAB_TYPES.has(String(submissionType || "").trim().toUpperCase());
+
+/** A FAB-group submission can only link OFAs whose BFA is received, even when its own
+ * date is tentative (enforced by ofaLinkError in server/src/services/ofaLinks.js). */
+export const linkNeedsBfa = (form) => isFabType(form.submission_type);
+
+/** Whether the form must have an OFA linked (same server rule): every non-OFA submission unless its
+ * date is tentative. `saved` is the record being edited — one saved with a real date only needs
+ * it when it's a FAB, and not if that FAB had no link before the rule. */
+export function linkRequired(form, saved = null) {
+  if (!form.submission_type || form.submission_type === "OFA" || form.tentative_date) return false;
+  if (!saved || saved.tentative_date) return true;
+  if (!isFabType(form.submission_type)) return false;
+  return !isFabType(saved.submission_type) || (saved.linked_ofa_ids || []).length > 0;
+}
 
 const TYPE_LABELS = {
   OFA: "OFA – Issued for Approval",
@@ -161,10 +176,11 @@ export function clusterByDate(records, typeSet) {
 /**
  * @param {Array} records - rows shaped like rowToRecord() output (id, project,
  *   submission_type, sub_date_raw, created_at_raw, completed_at, tag, status, ...)
- * @returns {null | { stages, currentIndex, gaps, avgPct }}
+ * @returns {{ stages, currentIndex, gaps, avgPct }} — with no records, every
+ *   stage is unreached (a new project's page still shows the empty timeline).
  */
 export function computeProjectLifecycle(records) {
-  if (!records || !records.length) return null;
+  records = records || [];
 
   const withCreated = records
     .map((r) => ({ r, d: parseDate(r.created_at_raw) }))
@@ -177,7 +193,7 @@ export function computeProjectLifecycle(records) {
   const ofaMatch = latestSubmission(ofaGroup);
   const fabMatch = latestSubmission(fabGroup);
 
-  const allCompleted = records.every((r) => (r.tag || "").startsWith("completed"));
+  const allCompleted = records.length > 0 && records.every((r) => (r.tag || "").startsWith("completed"));
   const completedDates = records.map((r) => parseDate(r.completed_at)).filter(Boolean);
   const completedDate =
     allCompleted && completedDates.length ? new Date(Math.max(...completedDates.map((d) => d.getTime()))) : null;
@@ -215,7 +231,7 @@ export function computeProjectLifecycle(records) {
   }
 
   const totalPct = records.reduce((sum, r) => sum + (Number(r.percentage) || 0), 0);
-  const avgPct = Math.round(totalPct / records.length);
+  const avgPct = records.length ? Math.round(totalPct / records.length) : 0;
 
   return { stages, currentIndex, gaps, avgPct };
 }
@@ -232,6 +248,23 @@ export function computeProjectLifecycle(records) {
  *    the only case the documents above can't self-report, since a deleted
  *    Change Order/RFI has no fields left to read a timestamp off of.
  */
+/**
+ * A client login's Activity: only what they did themselves — the RFI questions they
+ * answered (answered_by_you_at, from routes/clientPortal.js), newest first.
+ */
+export function buildClientActivity(rfis = [], limit = 10) {
+  const events = [];
+  for (const rfi of rfis) {
+    const name = `${rfi.type || "RFI"}${rfi.rfi_number ? ` #${rfi.rfi_number}` : ""} "${rfi.title}"`;
+    (rfi.questions || []).forEach((q, i) => {
+      const ts = parseDate(q.answered_by_you_at);
+      if (ts) events.push({ ts, title: `You answered Q${i + 1} of ${name}`, user: "" });
+    });
+  }
+  events.sort((a, b) => b.ts - a.ts);
+  return events.slice(0, limit).map((e) => ({ ...e, dateStr: fmtDateLong(e.ts) }));
+}
+
 export function buildCombinedActivity({ records = [], changeOrders = [], rfis = [], deletedEvents = [] }, limit = 10) {
   const events = [];
 

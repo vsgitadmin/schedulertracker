@@ -11,6 +11,8 @@ const activityLogSchema = new mongoose.Schema({
   // Every other writeLog() call in the app leaves this blank; unrelated to
   // (and doesn't change) the admin-only /api/activity-log page.
   project: { type: String, default: "", index: true },
-});
+},
+  { timestamps: true } // createdAt / updatedAt, kept by Mongoose on every write
+);
 
 module.exports = mongoose.model("ActivityLog", activityLogSchema);

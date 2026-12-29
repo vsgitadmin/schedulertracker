@@ -3,11 +3,12 @@ const createSafeRouter = require("../utils/safeRouter");
 const { Project, CompletedLog, Record, ChangeOrder } = require("../models");
 const { requireRole } = require("../middleware/auth");
 const { writeLog } = require("../services/logging");
-const { computeStatus } = require("../services/statusEngine");
+const { rowStatus } = require("../services/statusEngine");
 const { isChangeOrderSteelType } = require("../utils/billingStages");
 const { lockMessage, isPercentageLocked, isSentToFinance, isFinanceLocked, LOCK_SELECT } = require("../services/billingLocks");
 const { normalizePct } = require("../utils/percentage");
 const { refreshAmounts } = require("../services/billingAmounts");
+const { stageCapError } = require("../services/stageCap");
 
 // Live records not yet marked completed — completed ones are already in CompletedLog.
 const NOT_COMPLETED = { status: { $not: /^COMPLETED/i } };
@@ -110,7 +111,7 @@ router.get("/:name", requireRole("admin"), async (req, res) => {
     ...lockFields(liveSent.has(e.recordId) ? { ...e, invoiceReleased: "Yes" } : e),
   });
   const upcomingRow = (r) => {
-    const { status, tag } = computeStatus(r.dueDate, r.status);
+    const { status, tag } = rowStatus(r);
     return {
       id: r.legacyId,
       submission_name: r.submissionName,
@@ -223,13 +224,34 @@ router.put("/:name", requireRole("admin"), async (req, res) => {
     }
   }
 
+  // The project's IFA / IFC submissions can't add up to more than 100%.
+  const newPct = new Map([
+    ...entries.map((e) => [`log:${e._id}`, normalizePct(Number(percentages[String(e._id)]))]),
+    ...records.map((r) => [`rec:${r.legacyId}`, normalizePct(Number(upcomingPercentages[String(r.legacyId)]))]),
+  ]);
+  const capError = await stageCapError(name, (rows) => rows.map((row) => (newPct.has(row.key) ? { ...row, percentage: newPct.get(row.key) } : row)));
+  if (capError) return res.status(400).json({ ok: false, error: capError });
+
   if (hasAmount) await Project.updateOne({ name }, { $set: { ifaAmount, ifcAmount, amount } }, { upsert: true });
 
+  // The live Records' percentages — the Management & Finance Dashboards read
+  // these, not the CompletedLog snapshot, so a Record that drifted from its
+  // snapshot (e.g. edited after completion, before syncCompletedLog existed)
+  // is brought back in line even when the entry's own value is unchanged.
+  const livePct = new Map(
+    (
+      await Record.find({ legacyId: { $in: entries.map((e) => e.recordId).filter((id) => id != null) } })
+        .select("legacyId percentage")
+        .lean()
+    ).map((r) => [r.legacyId, r.percentage ?? 0])
+  );
   let changed = 0;
   for (const e of entries) {
     const pct = normalizePct(Number(percentages[String(e._id)]));
-    if (pct === (e.percentage ?? 0)) continue;
-    await CompletedLog.updateOne({ _id: e._id }, { percentage: pct });
+    const entryChanged = pct !== (e.percentage ?? 0);
+    const recordDrifted = livePct.has(e.recordId) && livePct.get(e.recordId) !== pct;
+    if (!entryChanged && !recordDrifted) continue;
+    if (entryChanged) await CompletedLog.updateOne({ _id: e._id }, { percentage: pct });
     if (e.recordId != null) await Record.updateOne({ legacyId: e.recordId }, { percentage: pct });
     changed++;
   }
@@ -238,6 +260,8 @@ router.put("/:name", requireRole("admin"), async (req, res) => {
     const pct = normalizePct(Number(upcomingPercentages[String(r.legacyId)]));
     if (pct === (r.percentage ?? 0)) continue;
     await Record.updateOne({ _id: r._id }, { percentage: pct });
+    // A reopened submission can still have a Completed Log entry — keep it in step.
+    await CompletedLog.updateMany({ recordId: r.legacyId }, { $set: { percentage: pct } });
     changed++;
   }
   // Store each submission's dollar amount for the new percentages / IFA-IFC amounts.

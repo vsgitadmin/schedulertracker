@@ -37,6 +37,7 @@ export default function RfiDetailsModal({
   canApprove = false,
   onApprove,
   onAnswerQuestion,
+  canAnswerQuestion, // client login: which questions it may answer, instead of the staff rules below (and no received switch)
   submissionOptions = [],
 }) {
   const toast = useToast();
@@ -48,7 +49,7 @@ export default function RfiDetailsModal({
 
   const awaitingApproval = isAwaitingApproval(rfi);
   // Internal RFIs are questions for the admins: only an admin answers them and ticks
-  // each question Open/Closed (closed = response received; closed ones sit at the bottom).
+  // each question Open/Closed (closed = response received).
   const internal = rfi.scope === "Internal";
   // Responses wait for approval (the RFI hasn't gone out yet) — admins can answer regardless.
   const canRespond = internal ? canApprove : canEdit && (!awaitingApproval || canApprove);
@@ -80,7 +81,8 @@ export default function RfiDetailsModal({
   }
 
   const questions = rfi.questions || [];
-  const receivedCount = questions.filter((q) => q.response_received_date).length;
+  // Questions sent on to the External RFI (q.sent_external) don't count as answered.
+  const receivedCount = questions.filter((q) => q.response_received_date && !q.sent_external).length;
   const pct = questions.length ? Math.round((receivedCount / questions.length) * 100) : 0;
   const linkedSubmissions = (rfi.linked_submission_ids || []).map(
     (id) => submissionOptions.find((s) => String(s.id) === String(id)) || { id, submission_name: "" }
@@ -127,7 +129,8 @@ export default function RfiDetailsModal({
             <div className="rfi-approval-note">
               <i className="bi bi-patch-check-fill" /> Approved by {rfi.approved_by}
               {rfi.approved_at ? ` on ${fmtDateLong(rfi.approved_at)}` : ""}
-              {canApprove && (
+              {internal && rfi.external_rfi_id ? " — closed and sent as an External RFI" : ""}
+              {canApprove && !rfi.external_rfi_id && (
                 <button type="button" className="btn btn-sm btn-link p-0 ms-2" onClick={() => onApprove(rfi, false)}>
                   Undo approval
                 </button>
@@ -160,19 +163,27 @@ export default function RfiDetailsModal({
               </div>
               {questions.map((q, idx) => {
                 const qReceived = !!q.response_received_date;
+                // Internal RFI already sent out: a question closed without a response went to the
+                // External RFI (rfis.js createExternalFromInternal) — shown as "External", not green/Closed.
+                const sentExternal = !!q.sent_external;
+                const qDone = qReceived && !sentExternal;
                 // Answered by an admin → only an admin can edit the answer or mark it unanswered (rfis.js canChangeAnswer).
                 const adminLocked = !!q.answered_by_admin && !canApprove;
-                const qCanRespond = canRespond && q.id !== "legacy" && !adminLocked;
+                const qCanRespond = canAnswerQuestion ? canAnswerQuestion(q) : canRespond && q.id !== "legacy" && !adminLocked && !sentExternal;
                 return (
-                  <div className={`rfi-question-item${qReceived ? " rfi-question-item-received" : ""}`} key={q.id || idx}>
+                  <div className={`rfi-question-item${qDone ? " rfi-question-item-received" : ""}`} key={q.id || idx}>
                     <div className="rfi-question-item-row">
-                      <span className={`rfi-question-badge${qReceived ? " rfi-question-badge-received" : ""}`}>
-                        {qReceived && <i className="bi bi-check-lg" />}
+                      <span className={`rfi-question-badge${qDone ? " rfi-question-badge-received" : ""}`}>
+                        {qDone && <i className="bi bi-check-lg" />}
                         <span>Q{idx + 1}</span>
                       </span>
                       <div className="rfi-question-text">{q.text}</div>
                       <div className="rfi-question-response">
-                        {internal ? (
+                        {sentExternal ? (
+                          <span className="co-chip" title="No internal response — sent to the client on the External RFI">
+                            <i className="bi bi-box-arrow-up-right" /> External
+                          </span>
+                        ) : internal ? (
                           <span
                             className={`co-chip ${qReceived ? "co-chip-green" : "co-chip-amber"}`}
                             title={qReceived ? `Closed on ${fmtDateLong(q.response_received_date)}` : "Open — awaiting an admin's response"}
@@ -203,7 +214,7 @@ export default function RfiDetailsModal({
                             <i className="bi bi-reply" /> {q.answer ? "Edit answer" : "Answer"}
                           </button>
                         ) : null}
-                        {qCanRespond ? (
+                        {qCanRespond && !canAnswerQuestion ? (
                           <button
                             type="button"
                             role="switch"
@@ -263,7 +274,7 @@ export default function RfiDetailsModal({
                       <div className="rfi-question-answer">
                         <i className="bi bi-reply-fill" />
                         <span className="rfi-answer-tag">Answer:</span> {q.answer}
-                        {q.answered_by && <span className="rfi-answered-by">— {q.answered_by}{q.answered_by_admin ? " (admin)" : ""}</span>}
+                        {q.answered_by && <span className="rfi-answered-by">— {q.answered_by}{q.answered_by_admin ? " (admin)" : q.answered_by_client ? " (client)" : ""}</span>}
                       </div>
                     )}
                   </div>
@@ -312,9 +323,11 @@ export default function RfiDetailsModal({
             )}
           </div>
 
-          <div className="co-created-by rfi-details-created-by">
-            <i className="bi bi-person" /> {rfi.created_by || "—"}
-          </div>
+          {!canAnswerQuestion && (
+            <div className="co-created-by rfi-details-created-by">
+              <i className="bi bi-person" /> {rfi.created_by || "—"}
+            </div>
+          )}
         </div>
 
         <div className="st-modal-footer">
@@ -361,7 +374,7 @@ export default function RfiDetailsModal({
         </div>
       </div>
 
-      <RfiMarkupWorkspace open={markupOpen} onClose={() => setMarkupOpen(false)} rfi={rfi} canEdit={canEdit} />
+      <RfiMarkupWorkspace open={markupOpen} onClose={() => setMarkupOpen(false)} rfi={rfi} canEdit={canEdit} submissionOptions={submissionOptions} />
     </div>
   );
 }

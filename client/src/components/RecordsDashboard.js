@@ -1,4 +1,5 @@
 "use client";
+import { SkeletonTableRows } from "./Skeleton";
 import { useEffect, useMemo, useState } from "react";
 import { useAuth } from "../lib/AuthContext";
 import { api, ApiError } from "../lib/api";
@@ -24,10 +25,19 @@ import Modal from "./Modal";
 import HoldAttachmentModal from "./HoldAttachmentModal";
 import HoldViewModal from "./HoldViewModal";
 import RecordInfoModal from "./RecordInfoModal";
+import ClientProjectCards from "./ClientProjectCards";
+import ClientHolidayMarquee from "./ClientHolidayMarquee";
+import TeamHolidayWarning from "./TeamHolidayWarning";
 import DailyPopup from "./DailyPopup";
 import BirthdayPopup from "./BirthdayPopup";
 import { useToast } from "../lib/ToastContext";
 import { requiresBfa } from "../lib/bfa";
+import { linkNeedsBfa, linkRequired } from "../lib/projectLifecycle";
+import StickyTableWrap from "./StickyTableWrap";
+import RfiMarkupWorkspace from "./RfiMarkupWorkspace";
+import { useClientPortal } from "../hooks/useClientPortal";
+import { CLIENT_RFI_MARKUP, rfiTypePrefix } from "../lib/markupKinds";
+import { isAdminView, isReviewer } from "../lib/roles";
 
 const SUBMISSION_TYPES = ["OFA", "FAB", "REAPPROVAL", "REVISION", "FOR REVIEW", "FIELD USE"];
 const STEEL_TYPES = [
@@ -74,10 +84,7 @@ const SORT_COLUMNS = [
   ["billable", "Billable"],
   ["invoice_released", "Invoice"],
 ];
-const EMPTY_FORM = { project: "", submission_name: "", client: "", team: "", submission_type: "", steel_type: "", sub_date: "", due_date: "", tentative_date: false, remarks: "", status_override: "", percentage: 0, billable: "No", invoice_released: "", linked_ofa_ids: [], no_ofa_reason: "" };
-// Picking one of these lets a non-OFA submission skip linking an OFA
-// (server-side list: NO_OFA_REASONS in routes/records.js).
-const NO_OFA_REASONS = ["Direct FAB", "Old Project", "Other"];
+const EMPTY_FORM = { project: "", submission_name: "", client: "", team: "", submission_type: "", steel_type: "", sub_date: "", due_date: "", tentative_date: false, remarks: "", status_override: "", percentage: 0, billable: "No", invoice_released: "", linked_ofa_ids: [] };
 
 /** Form state → FormData; linked_ofa_ids (an array) goes over as JSON. */
 function toFormData(form) {
@@ -91,7 +98,7 @@ function withProject(f, project) {
   return project === f.project ? f : { ...f, project, linked_ofa_ids: [] };
 }
 function withType(f, submission_type) {
-  return submission_type === "OFA" ? { ...f, submission_type, linked_ofa_ids: [], no_ofa_reason: "" } : { ...f, submission_type };
+  return submission_type === "OFA" ? { ...f, submission_type, linked_ofa_ids: [] } : { ...f, submission_type };
 }
 
 /** yyyy-MM-dd in local time, matching what <input type="date"> expects. */
@@ -99,6 +106,49 @@ function todayISO() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+// Internal columns and filters a client login doesn't get (the server leaves their values out too).
+const STAFF_ONLY_COLUMNS = new Set(["team", "remarks", "percentage", "qaqc", "billable", "invoice_released"]);
+// Table columns hidden from a client login: the internal ones, Client (every row is theirs),
+// and Sub Date / Ten. Date / Type of Submission (a tentative date shows as "YTD" instead).
+const CLIENT_HIDDEN_COLUMNS = new Set([...STAFF_ONLY_COLUMNS, "client", "sub_date", "tentative", "steel_type"]);
+
+/** A date cell: "YTD" (yet to be decided) when the record's dates are only tentative. */
+function DateCell({ record, value }) {
+  if (!record.tentative_date) return value;
+  return <span className="fw-semibold" title={value ? `Tentative: ${value}` : "Tentative date"}>YTD</span>;
+}
+
+/**
+ * A submission's pending RFIs / clarifications in the Weekly Status report's short form —
+ * "RFI#12 & #13", "RFI#4, CLR#2 & #3": the prefix is written on the first number of each
+ * run of the same type; one with no number is listed by title. Each label opens its markup.
+ */
+function PendingRfiCell({ rfis, onOpen }) {
+  if (!rfis?.length) return <span className="text-muted">—</span>;
+  let lastPrefix = null;
+  return rfis.map((rfi, i) => {
+    const num = String(rfi.rfi_number || "").trim();
+    let label = rfi.title;
+    if (num) {
+      const prefix = rfiTypePrefix(rfi); // "RFI", "CLR", "OTH" (type Other)…
+      // Only a number gets the prefix ("3", "3A" → "OTH#3A"); text typed in the number
+      // field ("OTH-3", "Mail Clarification#1") is kept as-is.
+      const ownPrefix = !/^#?\d/.test(num);
+      label = ownPrefix ? num : `${prefix === lastPrefix ? "" : prefix}#${num.replace(/^#/, "")}`;
+      lastPrefix = ownPrefix ? null : prefix;
+    }
+    const sep = i === 0 ? "" : i === rfis.length - 1 ? " & " : ", ";
+    return (
+      <span key={rfi.id} className="text-nowrap">
+        {sep}
+        <button type="button" className="pending-rfi-link" title={`${rfi.type}: ${rfi.title} — view markup`} onClick={() => onOpen(rfi.id)}>
+          {label}
+        </button>
+      </span>
+    );
+  });
 }
 
 /**
@@ -123,7 +173,9 @@ export default function RecordsDashboard() {
   const canEditPercentage = ["admin", "management"].includes(user.role);
   const canEditBillable = ["admin", "management", "team_lead"].includes(user.role);
   const canEditInvoiceReleased = !!user.can_edit_invoice_released;
-  const badgeTeam = user.role !== "admin";
+  const badgeTeam = !isAdminView(user);
+  const isClient = user.role === "client"; // view only, without the internal columns
+  const columns = isClient ? SORT_COLUMNS.filter(([key]) => !CLIENT_HIDDEN_COLUMNS.has(key)) : SORT_COLUMNS;
 
   const [meta, setMeta] = useState({ projects: [], clients: [] });
   const reloadMasterLists = () => api.get("/projects").then((d) => setMeta(d));
@@ -180,10 +232,30 @@ export default function RecordsDashboard() {
   const { data, isFetching, refetch: refetchRecords } = useRecordsQuery(selectedTeams === null ? null : queryParams);
   const records = data?.records || [];
 
+  // Client login: each submission's pending (unanswered) RFIs / clarifications, oldest
+  // sent first like the Weekly Status report, from the portal data the project cards use.
+  const { data: portal } = useClientPortal();
+  const pendingRfisBySubmission = useMemo(() => {
+    const map = new Map();
+    const pending = (portal?.rfis || []).filter((r) => !r.answered).sort((a, b) => (a.date || "").localeCompare(b.date || ""));
+    for (const rfi of pending) {
+      for (const id of rfi.linked_submission_ids || []) {
+        const key = String(id);
+        if (!map.has(key)) map.set(key, []);
+        map.get(key).push(rfi);
+      }
+    }
+    return map;
+  }, [portal]);
+  const [markupRfiId, setMarkupRfiId] = useState(null);
+  // Looked up by id, so an answer given inside the workspace shows once the data refetches.
+  const markupRfi = (portal?.rfis || []).find((r) => r.id === markupRfiId) || null;
+
   // ── Add form ──────────────────────────────────────────
   const [addForm, setAddForm] = useState({ ...EMPTY_FORM, percentage: "", sub_date: todayISO(), due_date: todayISO(), team: user.role !== "admin" ? user.username : "" });
   const addMutation = useAddRecord();
   const addJobStatus = projectStatusMap[addForm.project] || "active";
+  const pickableTeams = config?.recordTeams || config?.selectableTeams || [];
   const addProjectDetail = (meta.projectDetails || []).find((p) => p.name === addForm.project);
   const addJobReason = addProjectDetail?.job_status_reason || "";
   // A completed project only takes new records from an admin (adding one reopens it).
@@ -202,10 +274,10 @@ export default function RecordsDashboard() {
       toast.error(PROJECT_COMPLETED_NOTICE);
       return;
     }
-    // Every non-OFA submission must follow up on at least one completed OFA,
-    // unless a no-OFA reason is picked (enforced server-side too — POST /api/records).
-    if (addForm.submission_type !== "OFA" && !addForm.no_ofa_reason && !addForm.linked_ofa_ids.length) {
-      toast.error("Link at least one completed OFA, or pick Direct FAB / Old Project / Other.");
+    // Every non-OFA submission must follow up on at least one completed OFA
+    // or Reapproval, unless its date is tentative (enforced server-side too — POST /api/records).
+    if (linkRequired(addForm) && !addForm.linked_ofa_ids.length) {
+      toast.error("Link at least one completed OFA or Reapproval of this project.");
       return;
     }
     if (addForm.status_override === "ON HOLD" && !pendingHold) {
@@ -260,7 +332,6 @@ export default function RecordsDashboard() {
       invoice_released: r.invoice_released || "",
       bfa_received_date: r.bfa_received_date || "",
       linked_ofa_ids: r.linked_ofa_ids || [],
-      no_ofa_reason: r.no_ofa_reason || "",
     });
     setPendingHold(null);
   }
@@ -269,7 +340,16 @@ export default function RecordsDashboard() {
   const editStatusOptions = useMemo(() => {
     if (!editing) return [];
     const upper = (editing.status || "").toUpperCase();
-    if (upper.startsWith("COMPLETED")) return [{ value: "COMPLETED", label: "COMPLETED (locked)" }];
+    if (upper.startsWith("COMPLETED")) {
+      // Only an admin may reopen a completed record (server enforces it too):
+      // "" goes back to the status auto-calculated from the due date.
+      return user.role === "admin"
+        ? [
+            { value: "COMPLETED", label: "COMPLETED" },
+            { value: "", label: "Reopen (Auto — recompute from due date)" },
+          ]
+        : [{ value: "COMPLETED", label: "COMPLETED (locked)" }];
+    }
     if (upper === "ON HOLD") {
       return [
         { value: "ON HOLD", label: "ON HOLD" },
@@ -282,7 +362,7 @@ export default function RecordsDashboard() {
       { value: "COMPLETED", label: "Mark COMPLETED" },
       { value: "ON HOLD", label: "Put ON HOLD" },
     ];
-  }, [editing]);
+  }, [editing, user.role]);
 
   function submitEditRequest(e) {
     e.preventDefault();
@@ -378,12 +458,12 @@ export default function RecordsDashboard() {
   return (
     <div>
       {user.birthday && <BirthdayPopup username={user.username} birthday={user.birthday} />}
-      <DailyPopup username={user.username} role={user.role} />
+      {!isClient && <DailyPopup username={user.username} role={user.role} />}
 
       {canEdit && (
         <div className="card-form">
           <div className="section-title"><i className="bi bi-plus-circle" /> Add New Record</div>
-          <form onSubmit={submitAdd} className="row g-2">
+          <form onSubmit={submitAdd} className="row g-2 record-form">
             <div className="col-md-2">
               <label className="form-label small mb-1">Project <span className="text-danger">*</span></label>
               <SearchableDropdown
@@ -410,7 +490,7 @@ export default function RecordsDashboard() {
             </div>
             <div className="col-md-2">
               <label className="form-label small mb-1">Team <span className="text-danger">*</span></label>
-              <SearchableDropdown value={addForm.team} onChange={(v) => setAddForm((f) => ({ ...f, team: v }))} options={config?.selectableTeams || []} placeholder="Team" required />
+              <SearchableDropdown value={addForm.team} onChange={(v) => setAddForm((f) => ({ ...f, team: v }))} options={config?.recordTeams || config?.selectableTeams || []} placeholder="Team" required />
             </div>
             <div className="col-md-2">
               <label className="form-label small mb-1">Type <span className="text-danger">*</span></label>
@@ -432,13 +512,13 @@ export default function RecordsDashboard() {
             </div>
             <div className="col-md-2">
               <label className="form-label small mb-1">Submission Date</label>
-              <input type="date" className="form-control" value={addForm.sub_date} onChange={(e) => setAddForm((f) => ({ ...f, sub_date: e.target.value, due_date: e.target.value }))} />
+              <input type="date" className="form-control" value={addForm.sub_date} disabled={addForm.tentative_date} onChange={(e) => setAddForm((f) => ({ ...f, sub_date: e.target.value, due_date: e.target.value }))} />
             </div>
             <div className="col-md-2">
               <label className="form-label small mb-1">Due Date</label>
-              <input type="date" className="form-control" placeholder="Due date (auto)" value={addForm.due_date} onChange={(e) => setAddForm((f) => ({ ...f, due_date: e.target.value }))} />
+              <input type="date" className="form-control" placeholder="Due date (auto)" value={addForm.due_date} disabled={addForm.tentative_date} onChange={(e) => setAddForm((f) => ({ ...f, due_date: e.target.value }))} />
             </div>
-            <TentativeDateField checked={addForm.tentative_date} onChange={(v) => setAddForm((f) => ({ ...f, tentative_date: v }))} />
+            <TentativeDateField checked={addForm.tentative_date} onChange={(v) => setAddForm((f) => ({ ...f, tentative_date: v, ...(v ? { sub_date: "", due_date: "" } : {}) }))} />
             <div className="col-md-2">
               <label className="form-label small mb-1">Status</label>
               <select className="form-select" value={addForm.status_override} onChange={(e) => setAddForm((f) => ({ ...f, status_override: e.target.value }))}>
@@ -475,20 +555,10 @@ export default function RecordsDashboard() {
               </div>
             )}
             {addForm.submission_type && addForm.submission_type !== "OFA" && (
-              <div className="col-md-2">
-                <label className="form-label small mb-1">No OFA Reason</label>
-                <select className="form-select" value={addForm.no_ofa_reason} onChange={(e) => setAddForm((f) => ({ ...f, no_ofa_reason: e.target.value }))}>
-                  <option value="">— (link OFA)</option>
-                  {NO_OFA_REASONS.map((r) => (
-                    <option key={r} value={r}>{r}</option>
-                  ))}
-                </select>
-              </div>
-            )}
-            {addForm.submission_type && addForm.submission_type !== "OFA" && (
               <div className="col-md-4">
                 <OfaLinkPicker
-                  required={!addForm.no_ofa_reason}
+                  required={linkRequired(addForm)}
+                  needsBfa={linkNeedsBfa(addForm)}
                   project={addForm.project}
                   value={addForm.linked_ofa_ids}
                   onChange={(ids) => setAddForm((f) => ({ ...f, linked_ofa_ids: ids }))}
@@ -497,12 +567,13 @@ export default function RecordsDashboard() {
             )}
             {/* Label-height spacer keeps the button level with the inputs even
                 when the OFA picker grows taller with linked rows. */}
-            <div className="col-md-2 d-flex flex-column">
+            <div className="col-md-2 d-flex flex-column record-form-submit">
               <label className="form-label small mb-1 invisible">Add</label>
               <button type="submit" className="btn btn-dark w-100" disabled={addMutation.isPending || addJobStatus === "cancelled" || addBlockedCompleted}>
                 <i className="bi bi-plus-lg" /> Add Record
               </button>
             </div>
+            <TeamHolidayWarning team={addForm.team} teams={[user.username, ...pickableTeams]} subDate={addForm.sub_date} dueDate={addForm.due_date} />
             {addJobStatus === "hold" && (
               <div className="col-12">
                 <div className="alert alert-warning py-2 mb-0 small">
@@ -532,7 +603,7 @@ export default function RecordsDashboard() {
       {editing && (
         <div id="editPanel" className="visible">
           <div className="section-title">Edit Record #{editing.id}</div>
-          <form onSubmit={submitEditRequest} className="row g-2">
+          <form onSubmit={submitEditRequest} className="row g-2 record-form">
             <div className="col-md-3">
               <label className="form-label small mb-1">Project <span className="text-danger">*</span></label>
               <SearchableDropdown
@@ -556,7 +627,7 @@ export default function RecordsDashboard() {
             </div>
             <div className="col-md-2">
               <label className="form-label small mb-1">Team <span className="text-danger">*</span></label>
-              <SearchableDropdown value={editForm.team} onChange={(v) => setEditForm((f) => ({ ...f, team: v }))} options={config?.selectableTeams || []} required />
+              <SearchableDropdown value={editForm.team} onChange={(v) => setEditForm((f) => ({ ...f, team: v }))} options={config?.recordTeams || config?.selectableTeams || []} required />
             </div>
             <div className="col-md-2">
               <label className="form-label small mb-1">Type <span className="text-danger">*</span></label>
@@ -577,13 +648,13 @@ export default function RecordsDashboard() {
             </div>
             <div className="col-md-2">
               <label className="form-label small mb-1">Submission Date</label>
-              <input type="date" className="form-control" value={editForm.sub_date} onChange={(e) => setEditForm((f) => ({ ...f, sub_date: e.target.value, due_date: e.target.value }))} />
+              <input type="date" className="form-control" value={editForm.sub_date} disabled={editForm.tentative_date} onChange={(e) => setEditForm((f) => ({ ...f, sub_date: e.target.value, due_date: e.target.value }))} />
             </div>
             <div className="col-md-2">
               <label className="form-label small mb-1">Due Date</label>
-              <input type="date" className="form-control" value={editForm.due_date} onChange={(e) => setEditForm((f) => ({ ...f, due_date: e.target.value }))} />
+              <input type="date" className="form-control" value={editForm.due_date} disabled={editForm.tentative_date} onChange={(e) => setEditForm((f) => ({ ...f, due_date: e.target.value }))} />
             </div>
-            <TentativeDateField checked={editForm.tentative_date} onChange={(v) => setEditForm((f) => ({ ...f, tentative_date: v }))} />
+            <TentativeDateField checked={editForm.tentative_date} onChange={(v) => setEditForm((f) => ({ ...f, tentative_date: v, ...(v ? { sub_date: "", due_date: "" } : {}) }))} />
             <div className="col-md-2">
               <label className="form-label small mb-1">Status</label>
               <select className="form-select" value={editForm.status_override} onChange={(e) => setEditForm((f) => ({ ...f, status_override: e.target.value }))}>
@@ -634,7 +705,8 @@ export default function RecordsDashboard() {
                 <label className="form-label small mb-1">Invoice Released</label>
                 <select className="form-select" value={editForm.invoice_released} onChange={(e) => setEditForm((f) => ({ ...f, invoice_released: e.target.value }))}>
                   <option value="">—</option>
-                  <option value="Yes">Yes</option>
+                  {/* On hold: can't be invoiced. */}
+                  <option value="Yes" disabled={editForm.status_override === "ON HOLD" && editForm.invoice_released !== "Yes"}>Yes</option>
                   <option value="No">No</option>
                 </select>
               </div>
@@ -653,22 +725,13 @@ export default function RecordsDashboard() {
               </div>
             )}
             {editForm.submission_type && editForm.submission_type !== "OFA" && (
-              <div className="col-md-2">
-                <label className="form-label small mb-1">No OFA Reason</label>
-                <select className="form-select" value={editForm.no_ofa_reason} onChange={(e) => setEditForm((f) => ({ ...f, no_ofa_reason: e.target.value }))}>
-                  <option value="">— (link OFA)</option>
-                  {NO_OFA_REASONS.map((r) => (
-                    <option key={r} value={r}>{r}</option>
-                  ))}
-                </select>
-              </div>
-            )}
-            {editForm.submission_type && editForm.submission_type !== "OFA" && (
               <>
                 {/* Row break — keeps the picker on its own row when role-gated fields above are hidden. */}
                 <div className="w-100 mt-0" />
                 <div className="col-md-6">
                   <OfaLinkPicker
+                    required={linkRequired(editForm, editing)}
+                    needsBfa={linkNeedsBfa(editForm)}
                     project={editForm.project}
                     excludeId={editing.id}
                     value={editForm.linked_ofa_ids}
@@ -686,6 +749,10 @@ export default function RecordsDashboard() {
                 <button type="submit" className="btn btn-primary px-5">Save</button>
               </div>
             </div>
+            {/* A completed submission is already done, so leave on its dates no longer matters. */}
+            {editForm.status_override !== "COMPLETED" && (
+              <TeamHolidayWarning team={editForm.team} teams={[editing.team, ...pickableTeams]} subDate={editForm.sub_date} dueDate={editForm.due_date} />
+            )}
           </form>
         </div>
       )}
@@ -719,8 +786,10 @@ export default function RecordsDashboard() {
         </div>
       )}
 
+      {isClient && <ClientHolidayMarquee />}
+
       <div className="d-flex flex-wrap gap-2 align-items-center mb-2">
-        <div className="section-title mb-0"><i className="bi bi-table" /> Records ({data?.total ?? 0} record{data?.total === 1 ? "" : "s"})</div>
+        <div className="section-title mb-0"><i className="bi bi-table" /> {isClient ? "Submissions" : "Records"} ({data?.total ?? 0} {isClient ? "submission" : "record"}{data?.total === 1 ? "" : "s"})</div>
         <div className="ms-auto d-flex flex-wrap gap-2 align-items-center">
           <div className={`date-range-inline${customRange.from || customRange.to ? " active" : ""}`}>
             <i className="bi bi-calendar3 date-range-icon" />
@@ -784,16 +853,17 @@ export default function RecordsDashboard() {
       <div className="records-filter-bar d-flex flex-wrap gap-2 align-items-center mb-2">
         <span className="small text-muted fw-semibold"><i className="bi bi-funnel" /> Filters</span>
         <MultiSelectDropdown searchable width={200} value={filters.project} onChange={(v) => setFilter("project", v)} options={meta.projects} placeholder="All projects" />
-        <MultiSelectDropdown searchable width={180} value={filters.client} onChange={(v) => setFilter("client", v)} options={meta.clients} placeholder="All clients" />
+        {!isClient && <MultiSelectDropdown searchable width={180} value={filters.client} onChange={(v) => setFilter("client", v)} options={meta.clients} placeholder="All clients" />}
         <MultiSelectDropdown value={filters.type} onChange={(v) => setFilter("type", v)} options={SUBMISSION_TYPES} placeholder="All types" />
-        <MultiSelectDropdown value={filters.status} onChange={(v) => setFilter("status", v)} options={STATUS_FILTERS} placeholder="All statuses" />
-        <MultiSelectDropdown value={filters.steel_type} onChange={(v) => setFilter("steel_type", v)} options={[...STEEL_TYPES, ["__none__", "N/A"]]} placeholder="All submission types" />
+        {/* A client's listing has no overdue submissions (routes/clientPortal.js), so no Overdue filter either. */}
+        <MultiSelectDropdown value={filters.status} onChange={(v) => setFilter("status", v)} options={isClient ? STATUS_FILTERS.filter(([key]) => key !== "overdue") : STATUS_FILTERS} placeholder="All statuses" />
+        {!isClient && <MultiSelectDropdown value={filters.steel_type} onChange={(v) => setFilter("steel_type", v)} options={[...STEEL_TYPES, ["__none__", "N/A"]]} placeholder="All submission types" />}
         {[
           ["qaqc", "QA Done"],
           ["billable", "Billable"],
           ["invoice_released", "Invoice Released"],
           ["tentative", "Tentative Date"],
-        ].map(([key, label]) => (
+        ].filter(([key]) => !isClient || !CLIENT_HIDDEN_COLUMNS.has(key)).map(([key, label]) => (
           <MultiSelectDropdown key={key} value={filters[key]} onChange={(v) => setFilter(key, v)} options={[["Yes", `${label}: Yes`], ["No", `${label}: No`]]} placeholder={`${label}: Any`} />
         ))}
         {activeFilterCount > 0 && (
@@ -803,17 +873,18 @@ export default function RecordsDashboard() {
         )}
       </div>
 
-      <div className="table-wrap table-wrap-page-sticky">
-        <table className="table table-sm mb-0 records-table">
+      <StickyTableWrap>
+        <table className={`table table-sm mb-0 records-table${isClient ? " client-listing" : ""}`}>
           <thead>
             <tr>
               <th>#</th>
-              {SORT_COLUMNS.map(([key, label]) => (
+              {columns.map(([key, label]) => (
                 <th key={key} onClick={() => toggleSort(key)} style={{ cursor: "pointer" }}>
                   {label} {sort.col === key ? (sort.dir === "asc" ? "▲" : "▼") : "⇅"}
                 </th>
               ))}
-              <th>Actions</th>
+              {isClient && <th>Pending RFI</th>}
+              {!isClient && <th>Actions</th>}
             </tr>
           </thead>
           <tbody>
@@ -822,13 +893,13 @@ export default function RecordsDashboard() {
                 <td>{r.row_number}</td>
                 <td><a className="proj-link" href={`/projects/${encodeURIComponent(r.project)}`}>{r.project}</a></td>
                 <td><a href={`/projects/${encodeURIComponent(r.project)}`}>{r.submission_name}</a></td>
-                <td><a className="client-link" href={`/clients/${encodeURIComponent(r.client)}`}>{r.client}</a></td>
+                {!isClient && <td><a className="client-link" href={`/clients/${encodeURIComponent(r.client)}`}>{r.client}</a></td>}
                 <td>{r.submission_type}</td>
-                <td>{badgeTeam ? <span className="badge bg-dark">{r.team}</span> : r.team}</td>
-                <td>{r.sub_date}</td>
-                <td>{r.due_date}</td>
-                <td className="text-center"><TentativeCell tentative={r.tentative_date} /></td>
-                <td>
+                {!isClient && <td>{badgeTeam ? <span className="badge bg-dark">{r.team}</span> : r.team}</td>}
+                {!isClient && <td><DateCell record={r} value={r.sub_date} /></td>}
+                <td><DateCell record={r} value={r.due_date} /></td>
+                {!isClient && <td className="text-center"><TentativeCell tentative={r.tentative_date} /></td>}
+                {!isClient && <td>
                   {r.tag === "hold" && (r.hold_text || r.hold_image) ? (
                     <a href="#" className="text-decoration-underline" style={{ color: "#7c3aed" }} onClick={(e) => { e.preventDefault(); setHoldView(r); }}>
                       📎 {r.remarks || "note"}
@@ -836,9 +907,11 @@ export default function RecordsDashboard() {
                   ) : (
                     r.remarks
                   )}
-                </td>
+                </td>}
                 <td><StatusBadge status={r.status} tag={r.tag} /></td>
-                <td>{r.steel_type || "N/A"}</td>
+                {!isClient && <td>{r.steel_type || "N/A"}</td>}
+                {isClient && <td><PendingRfiCell rfis={pendingRfisBySubmission.get(String(r.id))} onOpen={setMarkupRfiId} /></td>}
+                {!isClient && <>
                 <td>
                   <PercentageCell value={r.percentage} />
                 </td>
@@ -849,7 +922,13 @@ export default function RecordsDashboard() {
                   <SwitchToggle label="Billable" value={r.billable} disabled={!canEditBillable || !canEditRecord(user, r)} requestConfirm={requestToggleConfirm} onChange={(v) => toggleField.mutate({ id: r.id, field: "billable", value: v })} />
                 </td>
                 <td>
-                  <SwitchToggle label="Invoice Released" value={r.invoice_released} disabled={!canEditInvoiceReleased} requestConfirm={requestToggleConfirm} onChange={(v) => toggleField.mutate({ id: r.id, field: "invoice_released", value: v })} />
+                  {/* On hold: can't be invoiced (it can still be switched off if it already is). */}
+                  <SwitchToggle
+                    label="Invoice Released"
+                    value={r.invoice_released}
+                    disabled={!canEditInvoiceReleased || (r.tag === "hold" && r.invoice_released !== "Yes")}
+                    title={r.tag === "hold" && r.invoice_released !== "Yes" ? "On hold — can't be invoiced" : undefined}
+                    requestConfirm={requestToggleConfirm} onChange={(v) => toggleField.mutate({ id: r.id, field: "invoice_released", value: v })} />
                 </td>
                 <td className="text-nowrap">
                   <button className="btn btn-sm btn-outline-secondary" title="Info" onClick={() => setInfoView(r)}>
@@ -870,7 +949,7 @@ export default function RecordsDashboard() {
                       <i className="bi bi-eye-slash" />
                     </button>
                   )}
-                  {r.tag === "hold" && (
+                  {r.tag === "hold" && !isReviewer(user) && (
                     <button
                       className="btn btn-sm btn-outline-secondary ms-1"
                       title="Edit hold attachment"
@@ -880,18 +959,20 @@ export default function RecordsDashboard() {
                     </button>
                   )}
                 </td>
+                </>}
               </tr>
             ))}
+            {!data && (isFetching || selectedTeams === null) && <SkeletonTableRows cols={columns.length + 2} />}
             {!records.length && !isFetching && (
               <tr>
-                <td colSpan={17} className="text-center text-muted py-4">
-                  No records to show.
+                <td colSpan={columns.length + 2} className="text-center text-muted py-4">
+                  No {isClient ? "submissions" : "records"} to show.
                 </td>
               </tr>
             )}
           </tbody>
         </table>
-      </div>
+      </StickyTableWrap>
 
       {data && data.pages > 1 && (
         <nav className="mt-2">
@@ -916,6 +997,8 @@ export default function RecordsDashboard() {
         </nav>
       )}
 
+      {isClient && <ClientProjectCards />}
+
       <HoldAttachmentModal
         open={holdModal.open}
         onClose={() => setHoldModal({ open: false, mode: null, recordId: null, initial: null })}
@@ -926,7 +1009,8 @@ export default function RecordsDashboard() {
         onSaved={refetchRecords}
       />
       <HoldViewModal open={!!holdView} onClose={() => setHoldView(null)} record={holdView} />
-      <RecordInfoModal open={!!infoView} onClose={() => setInfoView(null)} record={infoView} />
+      {isClient && <RfiMarkupWorkspace open={!!markupRfi} onClose={() => setMarkupRfiId(null)} rfi={markupRfi} kind={CLIENT_RFI_MARKUP} canEdit={false} />}
+      <RecordInfoModal noun={isClient ? "Submission" : "Record"} open={!!infoView} onClose={() => setInfoView(null)} record={infoView} />
 
       <Modal
         open={!!pendingToggle}

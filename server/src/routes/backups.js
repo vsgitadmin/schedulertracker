@@ -4,6 +4,7 @@ const multer = require("multer");
 const createSafeRouter = require("../utils/safeRouter");
 const { requireRole } = require("../middleware/auth");
 const { User } = require("../models");
+const { verifyPassword } = require("../services/passwords");
 const {
   BackupError,
   createFullBackup,
@@ -26,7 +27,8 @@ function sendBackupError(res, e) {
 /** Restoring overwrites everything, so the admin re-enters their own login password to confirm. */
 async function passwordMatches(req) {
   const user = await User.findById(req.session.userId).select("password").lean();
-  return !!user && user.password === String(req.body.password || "").trim();
+  if (!user) return false;
+  return (await verifyPassword(String(req.body.password || "").trim(), user.password)).ok;
 }
 
 /** GET /api/backups — admin-only list of whole-system backup archives, newest first. */

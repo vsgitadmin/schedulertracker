@@ -12,6 +12,9 @@ const ChangeOrder = require("./ChangeOrder");
 const Rfi = require("./Rfi");
 const Issue = require("./Issue");
 const MonthlyTarget = require("./MonthlyTarget");
+const Department = require("./Department");
+const Suggestion = require("./Suggestion");
+const Holiday = require("./Holiday");
 
 module.exports = {
   User,
@@ -32,4 +35,7 @@ module.exports = {
   Rfi,
   Issue,
   MonthlyTarget,
+  Department,
+  Suggestion,
+  Holiday,
 };

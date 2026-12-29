@@ -2,8 +2,8 @@ const express = require("express");
 const path = require("path");
 const ExcelJS = require("exceljs");
 const createSafeRouter = require("../utils/safeRouter");
-const { Project, Client, Record, Rfi, ChangeOrder, CompletedLog } = require("../models");
-const { requireRole, requireAuth } = require("../middleware/auth");
+const { Project, Client, Record, Rfi, ChangeOrder, CompletedLog, User } = require("../models");
+const { requireRole, requireAuth, viewerOf } = require("../middleware/auth");
 const upload = require("../middleware/upload");
 const { writeLog } = require("../services/logging");
 const statusEngine = require("../services/statusEngine");
@@ -23,18 +23,27 @@ const { filterChangeOrdersForViewer } = require("./changeOrders");
 const { BILLING_STAGES, isChangeOrderSteelType } = require("../utils/billingStages");
 const { renameProject, renameClient, RenameError } = require("../services/renameCascade");
 const { displayPct } = require("../utils/percentage");
+const { EMAIL_RE } = require("../services/rfiEmail");
 
 const router = createSafeRouter();
 
 /** "[Record: 12, Rfi: 3]" — how many docs a rename rewrote, for the activity log. */
 const formatCounts = (counts) => `[${Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(", ") || "no linked data"}]`;
 
-/** Optional job_number / client_project_manager from a request body → Project $set fields (only those sent). */
+/** Optional job_number / client_project_manager(_email) / po_number from a request body → Project $set fields (only those sent). */
 function optionalProjectDetails(b) {
   const set = {};
   if (b.job_number != null) set.jobNumber = String(b.job_number).trim();
   if (b.client_project_manager != null) set.clientProjectManager = String(b.client_project_manager).trim();
+  if (b.client_project_manager_email != null) set.clientProjectManagerEmail = String(b.client_project_manager_email).trim().toLowerCase();
+  if (b.po_number != null) set.poNumber = String(b.po_number).trim();
   return set;
+}
+
+/** An error message when the Client Project Manager email sent isn't a valid address (blank is fine), else null. */
+function pmEmailError(b) {
+  const { clientProjectManagerEmail: email } = optionalProjectDetails(b);
+  return email && !EMAIL_RE.test(email) ? "Enter a valid Client Project Manager email." : null;
 }
 
 /**
@@ -92,26 +101,32 @@ function billingProgressFrom(completed, upcoming) {
  * need the full org-wide list, not just the caller's own allowed teams.
  * Each `projectDetails` entry's `accessible` flag says whether the caller may
  * open that project's detail page from the Manage Projects page: one of the
- * caller's getAccessUsers is the Team or Created By on any of its submissions.
+ * caller's getAccessUsers is the Team or Created By on any of its submissions,
+ * or the project is still empty (no submission, Completed Log row, RFI or
+ * change order yet), so a newly added project can be opened by everyone.
  */
 router.get("/", requireAuth, async (req, res) => {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const accessUsers = await getAccessUsers(username, role);
   const accessAll = !accessUsers;
   // Completed Log too — a project whose submissions only survive there
   // (see loadRecords' archivedProject) still belongs to the same team.
   const fields = "project team createdBy";
-  const [projects, clients, teams, liveRows, archivedRows] = await Promise.all([
+  const [projects, clients, teams, liveRows, archivedRows, rfiProjects, coProjects] = await Promise.all([
     Project.find({}).sort({ name: 1 }).lean(),
     Client.find({}).sort({ name: 1 }).lean(),
     getTeamsFromUsers(),
     accessAll ? [] : Record.find({}).select(fields).lean(),
     accessAll ? [] : CompletedLog.find({}).select(fields).lean(),
+    accessAll ? [] : Rfi.distinct("project"),
+    accessAll ? [] : ChangeOrder.distinct("project"),
   ]);
   const accessLower = (accessUsers || []).map((u) => u.toLowerCase());
   const ownSet = new Set(
     [...liveRows, ...archivedRows].filter((r) => accessLower.some((u) => belongsTo(r, u))).map((r) => r.project)
   );
+  // Projects with any data at all; the rest are empty and open to every user.
+  const usedSet = new Set([...liveRows, ...archivedRows].map((r) => r.project).concat(rfiProjects, coProjects));
   res.json({
     projects: projects.map((p) => p.name),
     clients: clients.map((c) => c.name),
@@ -120,7 +135,9 @@ router.get("/", requireAuth, async (req, res) => {
       client: p.client || "",
       job_number: p.jobNumber || "",
       client_project_manager: p.clientProjectManager || "",
-      accessible: accessAll || ownSet.has(p.name),
+      client_project_manager_email: p.clientProjectManagerEmail || "",
+      po_number: p.poNumber || "",
+      accessible: accessAll || ownSet.has(p.name) || !usedSet.has(p.name),
       job_status: p.jobStatus || "active",
       job_status_reason: p.jobStatusReason || "",
       completed: !!p.completed,
@@ -147,7 +164,7 @@ router.get("/export", requireRole("admin", "management"), async (req, res) => {
 
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet("Projects & Clients");
-  ws.addRow(["Client", "Project"]);
+  ws.addRow(["Client", "Project", "PO Number"]);
   ws.getRow(1).eachCell((cell) => {
     cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1E3A8A" } };
     cell.font = { color: { argb: "FFFFFFFF" }, bold: true };
@@ -157,11 +174,11 @@ router.get("/export", requireRole("admin", "management"), async (req, res) => {
 
   for (const c of clients) {
     const own = projects.filter((p) => p.client === c.name);
-    if (!own.length) ws.addRow([c.name, ""]);
-    for (const p of own) ws.addRow([c.name, p.name]);
+    if (!own.length) ws.addRow([c.name, "", ""]);
+    for (const p of own) ws.addRow([c.name, p.name, p.poNumber || ""]);
   }
   for (const p of projects.filter((p) => !p.client || !clientNames.has(p.client))) {
-    ws.addRow(["Unassigned", p.name]);
+    ws.addRow(["Unassigned", p.name, p.poNumber || ""]);
   }
 
   ws.columns.forEach((col) => {
@@ -171,7 +188,7 @@ router.get("/export", requireRole("admin", "management"), async (req, res) => {
     });
     col.width = Math.min(Math.max(maxLen + 2, 14), 60);
   });
-  ws.autoFilter = { from: "A1", to: "B1" };
+  ws.autoFilter = { from: "A1", to: "C1" };
 
   writeLog("EXPORT-PROJECTS", `Exported ${projects.length} projects, ${clients.length} clients`, req.session.username);
 
@@ -198,7 +215,7 @@ router.get("/export", requireRole("admin", "management"), async (req, res) => {
  */
 router.get("/:name", requireAuth, async (req, res) => {
   const name = decodeURIComponent(req.params.name);
-  const [p, billingProgress] = await Promise.all([Project.findOne({ name }).lean(), loadBillingProgress(name, req.session.role === "admin")]);
+  const [p, billingProgress] = await Promise.all([Project.findOne({ name }).lean(), loadBillingProgress(name, viewerOf(req).role === "admin")]);
   if (!p) {
     if (!(await Record.exists({ project: name }))) {
       return res.status(404).json({ ok: false, error: "Project not found." });
@@ -208,6 +225,8 @@ router.get("/:name", requireAuth, async (req, res) => {
       client: "",
       job_number: "",
       client_project_manager: "",
+      client_project_manager_email: "",
+      po_number: "",
       completed: false,
       completed_at: "",
       ofa_completed: false,
@@ -228,6 +247,8 @@ router.get("/:name", requireAuth, async (req, res) => {
     client: p.client || "",
     job_number: p.jobNumber || "",
     client_project_manager: p.clientProjectManager || "",
+    client_project_manager_email: p.clientProjectManagerEmail || "",
+    po_number: p.poNumber || "",
     completed: !!p.completed,
     completed_at: p.completedAt ? new Date(p.completedAt).toISOString() : "",
     ofa_completed: !!p.ofaCompleted,
@@ -244,6 +265,29 @@ router.get("/:name", requireAuth, async (req, res) => {
   });
 });
 
+/** Sends built weekly-status data as the download: .xlsx, or .pdf with ?format=pdf. Also used by the client login (routes/clientPortal.js). */
+async function sendWeeklyStatus(req, res, name, data) {
+  const asPdf = req.query.format === "pdf";
+  const t = statusEngine.todayUTC();
+  const pad = (n) => String(n).padStart(2, "0");
+  // "<Project name>_Weekly_status_mm_dd_yy" — project name kept as typed (spaces
+  // included); only characters invalid in file names / HTTP headers are dropped.
+  const safeName = name.replace(/[\\/:*?"<>|\x00-\x1f\x7f-￿]/g, "").trim() || "Project";
+  const filename = `${safeName}_Weekly_status_${pad(t.getUTCMonth() + 1)}_${pad(t.getUTCDate())}_${String(t.getUTCFullYear()).slice(2)}.${asPdf ? "pdf" : "xlsx"}`;
+
+  writeLog("WEEKLY-STATUS-EXPORT", `'${name}' (${asPdf ? "pdf" : "xlsx"})`, req.session.username);
+  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+  if (asPdf) {
+    res.setHeader("Content-Type", "application/pdf");
+    buildWeeklyStatusPdf(data, res);
+    return;
+  }
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  const wb = await buildWeeklyStatusWorkbook(data);
+  await wb.xlsx.write(res);
+  res.end();
+}
+
 /**
  * GET /api/projects/:name/weekly-status — downloads the project's Weekly
  * Project Status report — .xlsx by default, .pdf with ?format=pdf (see
@@ -252,7 +296,7 @@ router.get("/:name", requireAuth, async (req, res) => {
  */
 router.get("/:name/weekly-status", requireAuth, async (req, res) => {
   const name = decodeURIComponent(req.params.name);
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const [project, records, rfis, changeOrders] = await Promise.all([
     Project.findOne({ name }).lean(),
     loadRecords(username, role, null, { includeAllCompleted: true, archivedProject: name }).then((rows) => rows.filter((r) => r.project === name)),
@@ -276,25 +320,7 @@ router.get("/:name/weekly-status", requireAuth, async (req, res) => {
     submissionNames: new Map(linked.map((r) => [r.legacyId, r.submissionName])),
   });
 
-  const asPdf = req.query.format === "pdf";
-  const t = statusEngine.todayUTC();
-  const pad = (n) => String(n).padStart(2, "0");
-  // "<Project name>_Weekly_status_mm_dd_yy" — project name kept as typed (spaces
-  // included); only characters invalid in file names / HTTP headers are dropped.
-  const safeName = name.replace(/[\\/:*?"<>|\x00-\x1f\x7f-￿]/g, "").trim() || "Project";
-  const filename = `${safeName}_Weekly_status_${pad(t.getUTCMonth() + 1)}_${pad(t.getUTCDate())}_${String(t.getUTCFullYear()).slice(2)}.${asPdf ? "pdf" : "xlsx"}`;
-
-  writeLog("WEEKLY-STATUS-EXPORT", `'${name}' (${asPdf ? "pdf" : "xlsx"})`, username);
-  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-  if (asPdf) {
-    res.setHeader("Content-Type", "application/pdf");
-    buildWeeklyStatusPdf(data, res);
-    return;
-  }
-  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-  const wb = await buildWeeklyStatusWorkbook(data);
-  await wb.xlsx.write(res);
-  res.end();
+  await sendWeeklyStatus(req, res, name, data);
 });
 
 /**
@@ -377,6 +403,8 @@ router.post("/:name/report-details", requireAuth, async (req, res) => {
     return res.status(403).json({ ok: false, error: "You don't have permission to update this project." });
   }
   const name = decodeURIComponent(req.params.name);
+  const emailError = pmEmailError(req.body);
+  if (emailError) return res.status(400).json({ ok: false, error: emailError });
   const set = optionalProjectDetails(req.body);
   if (!Object.keys(set).length) return res.json({ ok: true });
   await Project.updateOne({ name }, { $set: set }, { upsert: true });
@@ -453,6 +481,10 @@ router.post("/", requireRole("admin", "management", "team_lead"), async (req, re
     return res.status(403).json({ ok: false, error: "Only admins can manage projects and clients." });
   }
 
+  // Checked before anything is saved (an edit renames the project first).
+  const emailError = ["add", "edit"].includes(action) ? pmEmailError(b) : null;
+  if (emailError) return res.status(400).json({ ok: false, error: emailError });
+
   try {
     switch (action) {
       case "add": {
@@ -518,6 +550,8 @@ router.post("/", requireRole("admin", "management", "team_lead"), async (req, re
         // unassigned, same "deleting doesn't touch what already points at it"
         // rule the "existing records are not affected" note documents below.
         await Project.updateMany({ client: name }, { $set: { client: "" } });
+        // Its client logins lose their link too, so they see nothing until re-linked.
+        await User.updateMany({ clientName: name }, { $set: { clientName: "" } });
         writeLog("DEL-CLIENT", `'${name}'`, user);
         return res.json({ ok: true, message: `Client '${name}' deleted. Its projects are now unassigned; existing records are not affected.` });
       }
@@ -587,3 +621,4 @@ module.exports = router;
 // Shared with routes/dashboard.js so its charts match the project page's Billing Progress card.
 module.exports.loadBillingProgress = loadBillingProgress;
 module.exports.billingProgressFrom = billingProgressFrom;
+module.exports.sendWeeklyStatus = sendWeeklyStatus;

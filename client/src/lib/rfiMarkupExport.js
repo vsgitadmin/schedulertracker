@@ -1,5 +1,6 @@
 import { API_URL } from "./api";
 import { resolveMarkStyle } from "../components/RfiMarkStylePanel";
+import { isProfileShape, PROFILE_SHAPES, profilePath } from "./profileShapes";
 import { RFI_MARKUP, fmtMarkupDate } from "./markupKinds";
 
 // Mark geometry shared by the Mark Up workspace (SVG on screen) and the PDF
@@ -110,6 +111,8 @@ export function ellipseCloudPath(x, y, w, h, scallop, inward = false) {
  * Shared by the workspace and the PDF export so both draw the same shape.
  */
 export function markBoxPath(s, x, y, w, h, unit) {
+  const profile = profilePath(s.borderStyle, x, y, w, h);
+  if (profile) return { d: profile };
   const borderW = s.borderWidth * unit;
   const dashed = s.borderStyle === "dashed" || s.borderStyle === "ellipse-dashed";
   const dash = dashed ? [borderW * 4, borderW * 2.5] : undefined;
@@ -130,10 +133,20 @@ export function markBoxPath(s, x, y, w, h, unit) {
       return { d: `M${x},${y} H${x + w} V${y + h} H${x} Z`, dash };
   }
 }
+
+/**
+ * Whether a box's fill is multiplied onto the page, like highlighter ink: on
+ * white paper it is exactly the fill color, and the drawing's lines stay
+ * visible through it even at full opacity. White is painted normally —
+ * multiplied it would be invisible, and it's the way to blank an area out.
+ */
+export const fillMultiplies = (s) => String(s.fillColor).toLowerCase() !== "#ffffff";
+
 /** Ids of the marks that get the full "Qn: text" label — each question's first in reading order. */
 export function fullLabelMarkIds(marks) {
   const first = new Map();
   for (const m of marks) {
+    if (!m.question_id) continue; // plain box, no label
     const cur = first.get(m.question_id);
     if (!cur || m.page < cur.page || (m.page === cur.page && (m.y < cur.y || (m.y === cur.y && m.x < cur.x)))) {
       first.set(m.question_id, m);
@@ -142,7 +155,7 @@ export function fullLabelMarkIds(marks) {
   return new Set([...first.values()].map((m) => m.id));
 }
 
-/** The leader line's geometry for a mark on a w×h px page: label anchor, optional bend, box end (null = no line). */
+/** The leader line's geometry for a mark on a w×h px page: label anchor, optional bend, box end (null = no line, e.g. a plain box without a label). */
 export function leaderLine(m, s, pw, ph) {
   const x = m.x * pw;
   const y = m.y * ph;
@@ -152,7 +165,7 @@ export function leaderLine(m, s, pw, ph) {
   const bend = m.line_bend_x != null ? [m.line_bend_x * pw, m.line_bend_y * ph] : null;
   const from = bend || label;
   const end =
-    s.lineStyle === "none"
+    s.lineStyle === "none" || !m.question_id
       ? null
       : m.line_end_x != null
       ? [x + m.line_end_x * w, y + m.line_end_y * h]
@@ -160,12 +173,128 @@ export function leaderLine(m, s, pw, ph) {
   return { label, bend, from, end };
 }
 
+/**
+ * A mark's extra leader lines (mark.lines) on a w×h px page, same order: each
+ * from the label — or the box's edge on a plain box, which has no label — via
+ * an optional bend to its end point. `from` is the point before `end`.
+ */
+export function extraLeaderLines(m, s, pw, ph) {
+  if (s.lineStyle === "none") return [];
+  const [x, y, w, h] = [m.x * pw, m.y * ph, m.w * pw, m.h * ph];
+  return (m.lines || []).map((l) => {
+    const end = [l.x * pw, l.y * ph];
+    const bend = l.bend_x != null ? [l.bend_x * pw, l.bend_y * ph] : null;
+    const start = m.question_id
+      ? [m.label_x * pw, m.label_y * ph]
+      : boxAnchorPoint("edge-center", x, y, w, h, ...(bend || end)) || [x + w / 2, y + h / 2];
+    return { start, bend, from: bend || start, end };
+  });
+}
+
+/** Where the ray from `from` (inside rect r) toward `to` leaves r; null when `to` is inside r too. */
+function rectExit(r, from, to) {
+  const dx = to[0] - from[0];
+  const dy = to[1] - from[1];
+  if (!dx && !dy) return null;
+  const tx = dx ? ((dx > 0 ? r.x + r.w : r.x) - from[0]) / dx : Infinity;
+  const ty = dy ? ((dy > 0 ? r.y + r.h : r.y) - from[1]) / dy : Infinity;
+  const t = Math.min(tx, ty);
+  return t >= 1 ? null : [from[0] + dx * t, from[1] + dy * t];
+}
+
+/**
+ * The line from a placed image connected to a question (image.question_id) on a w×h px page:
+ * from the image's edge to the edge of that question's nearest label ("Q1: …" callout) on the
+ * same page. `labelBoxes`: mark id → its label's box in page px ({ x, y, w, h }); a label not in
+ * it counts as its anchor point. Returns { start, end, mark }, or null when the question has no
+ * label on the page or the two overlap. Dragged points (link_start_* on the image, link_end_* on
+ * the label box, link_bend_* on the page) replace the automatic ones; `bend` is null when unset.
+ * Also returns `img` and `box` (the label box), the rects those points are relative to.
+ */
+export function imageLink(im, marks, pw, ph, labelBoxes) {
+  if (!im.question_id) return null;
+  const r = { x: im.x * pw, y: im.y * ph, w: im.w * pw, h: im.h * ph };
+  const c = [r.x + r.w / 2, r.y + r.h / 2];
+  let best = null;
+  for (const m of marks || []) {
+    if (m.page !== im.page || m.question_id !== im.question_id) continue;
+    const b = labelBoxes?.get(m.id) || { x: m.label_x * pw, y: m.label_y * ph, w: 0, h: 0 };
+    const d = Math.hypot(b.x + b.w / 2 - c[0], b.y + b.h / 2 - c[1]);
+    if (!best || d < best.d) best = { m, b, d };
+  }
+  if (!best) return null;
+  const b = best.b;
+  const bc = [b.x + b.w / 2, b.y + b.h / 2];
+  const set = (v) => v !== null && v !== undefined;
+  const bend = set(im.link_bend_x) && set(im.link_bend_y) ? [im.link_bend_x * pw, im.link_bend_y * ph] : null;
+  const end = set(im.link_end_x) && set(im.link_end_y) ? [b.x + im.link_end_x * b.w, b.y + im.link_end_y * b.h] : null;
+  const start = set(im.link_start_x) && set(im.link_start_y) ? [r.x + im.link_start_x * r.w, r.y + im.link_start_y * r.h] : null;
+  // Automatic ends: where the line, aimed at the next point along it, leaves the image / label box.
+  const autoStart = start || rectExit(r, c, bend || end || bc) || (bend ? c : null);
+  const autoEnd = end || (b.w || b.h ? rectExit(b, bc, bend || autoStart || c) || (bend ? bc : null) : bc);
+  return autoStart && autoEnd ? { start: autoStart, bend, end: autoEnd, mark: best.m, img: r, box: b } : null;
+}
+
+/** Image links are always red. */
+export const IMAGE_LINK_COLOR = "#dc3545";
+
+/** An image link's line style: its mark's width, dash and end marker (solid when that mark's own
+ * line is turned off), in IMAGE_LINK_COLOR. */
+export function imageLinkStyle(mark) {
+  const s = markStyle(mark);
+  return { ...s, lineColor: IMAGE_LINK_COLOR, ...(s.lineStyle === "none" ? { lineStyle: "solid" } : {}) };
+}
+
+// ---------------------------------------------------------------------------
+// Client additions: text notes the client types onto a page (placed items with
+// kind "text", stored alongside images) and the "username · date time" line
+// shown under the client's images, notes and answers.
+// ---------------------------------------------------------------------------
+
+/** A placed item that's a text note rather than an image. */
+export const isTextNote = (im) => im?.kind === "text";
+
+/** Text notes: size in px at a 1000px-wide page (like mark styles); keep in step with the server's DEFAULT_NOTE_FONT. */
+export const NOTE_DEFAULT_FONT = 14;
+export const NOTE_MIN_FONT = 6;
+export const NOTE_MAX_FONT = 60;
+export const NOTE_COLOR = "#dc2626";
+/** The author line under a client's item: this × the item's font size (images use NOTE_DEFAULT_FONT). */
+export const AUTHOR_STAMP_SCALE = 0.75;
+export const AUTHOR_STAMP_COLOR = "#374151";
+export const AUTHOR_STAMP_BG = "#fef9c3"; // keep in step with .rfi-mk-author in globals.css
+export const AUTHOR_STAMP_BORDER = "#e5d97a";
+
+/** "jdoe · Dec 21, 2026, 3:45 PM" — blank without a name; the time is left off when unknown. */
+export function fmtAuthorStamp(by, at) {
+  if (!by) return "";
+  const d = at ? new Date(at) : null;
+  const when =
+    d && !isNaN(d.getTime())
+      ? d.toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })
+      : "";
+  return when ? `${by} · ${when}` : by;
+}
+
+/** The author line under a placed image / note: only for ones the client added. */
+export const placedAuthorStamp = (im) => (im?.by_client ? fmtAuthorStamp(im.added_by, im.added_at) : "");
+
+/**
+ * The author line under a question's answer when the client gave it: their unsent draft
+ * (shown only to the client, `withDraft`) or the answer they sent. Blank otherwise.
+ */
+export function answerAuthorStamp(q, withDraft = false) {
+  if (!q) return "";
+  if (withDraft && q.draft) return fmtAuthorStamp(q.draft_by, q.draft_at);
+  return q.answer && q.answered_by_client ? fmtAuthorStamp(q.answered_by, q.client_answered_at) : "";
+}
+
 /** Which side of the label the line leaves from (resolves "auto" to the side facing the box). */
 export const labelSideOf = (m, s) => (s.labelSide !== "auto" ? s.labelSide : m.label_x < m.x + m.w / 2 ? "right" : "left");
 
 // ---------------------------------------------------------------------------
 // PDF export — the uploaded PDF with its marks, labels and placed images
-// drawn into the pages (pdf-lib, loaded on demand).
+// added as editable PDF annotations (pdf-lib, loaded on demand).
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -192,10 +321,22 @@ export const PAGE_STAMP = {
 /** px per stamp unit on a page `w`×`h` px. */
 export const pageStampUnit = (w, h) => Math.max(w, h) / 1000;
 
-/** The stamp's lines for a page, or null when this kind has no stamp. */
-export function pageStampLines(kind, record, pageNo, totalPages) {
+/**
+ * The page number shown on the stamp: numbering starts at settings.page_start (default 1),
+ * and "OF" shows settings.page_total (default: the last page's number) — so a PDF that is
+ * part of a larger set can read e.g. "3 OF 10".
+ */
+export function stampPageNumbers(pageNo, totalPages, settings) {
+  const start = Number(settings?.page_start) || 1;
+  const total = Number(settings?.page_total) || start - 1 + totalPages;
+  return { no: start - 1 + pageNo, total };
+}
+
+/** The stamp's lines for a page, or null when this kind has no stamp. `settings` is the PDF's stamp_settings. */
+export function pageStampLines(kind, record, pageNo, totalPages, settings = null) {
   if (!kind.pageStamp || !record) return null;
-  return [...kind.pageStamp(record), `Page No: ${pageNo} OF ${totalPages}`];
+  const { no, total } = stampPageNumbers(pageNo, totalPages, settings);
+  return [...kind.pageStamp(record, settings), `Page No: ${no} OF ${total}`];
 }
 
 /** A page's saved stamp position ({ x, y } fractions of the box's top-left), or null for the default top-right spot. */
@@ -299,21 +440,47 @@ function roundRectPath(x, y, w, h, r) {
 function viewMatrix(page) {
   const { x, y, width: w, height: h } = page.getCropBox();
   const rot = ((page.getRotation().angle % 360) + 360) % 360;
-  if (rot === 90) return { m: [0, 1, -1, 0, x + w, y], W: h, H: w };
-  if (rot === 180) return { m: [-1, 0, 0, -1, x + w, y + h], W: w, H: h };
-  if (rot === 270) return { m: [0, -1, 1, 0, x, y + h], W: h, H: w };
-  return { m: [1, 0, 0, 1, x, y], W: w, H: h };
+  if (rot === 90) return { m: [0, 1, -1, 0, x + w, y], W: h, H: w, rot };
+  if (rot === 180) return { m: [-1, 0, 0, -1, x + w, y + h], W: w, H: h, rot };
+  if (rot === 270) return { m: [0, -1, 1, 0, x, y + h], W: h, H: w, rot };
+  return { m: [1, 0, 0, 1, x, y], W: w, H: h, rot };
 }
 
-/** Draws one markup doc's marks, labels and images — and the page stamp, when `stampLines(pageNo, total)`
- * gives one — into its loaded pdf-lib document. */
+const ANNOT_AUTHOR = "VectorShades";
+/** "#rrggbb" → [r, g, b] in 0–1, for annotation color entries (/C, /IC). */
+function rgbArray(hex) {
+  const n = parseInt(String(hex || "#000000").slice(1), 16) || 0;
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+const r3 = (v) => Math.round(v * 1000) / 1000;
+/** Annotation line-ending names (/LE) for a mark style's lineEnd. */
+const LINE_ENDING = { arrow: "ClosedArrow", dot: "Circle" };
+const TEXT_ALIGN_Q = { left: 0, center: 1, right: 2 };
+
+/**
+ * Adds one markup doc's marks, labels, images and page stamps (when
+ * `stampLines(pageNo, total)` gives one) to its loaded pdf-lib document as PDF
+ * annotations — not drawn into the page — so the downloaded file stays
+ * editable in Acrobat / Bluebeam: each mark is a Square / Circle annotation
+ * (cloudy border for revision clouds) whose comment is its question, each
+ * label a FreeText callout with its leader line, each placed image a Stamp
+ * (locked when it's locked in the workspace) and each page stamp a FreeText box.
+ *
+ * Every annotation carries an appearance stream painted with the same drawing
+ * code the workspace's shapes follow, so the file looks the same in any viewer
+ * until someone edits a markup there.
+ */
 async function annotateDoc(lib, pdfDoc, { base, doc, items, prefix, stampLines = () => null }) {
-  const { rgb, StandardFonts, LineCapStyle, pushGraphicsState, popGraphicsState, concatTransformationMatrix } = lib;
+  const { rgb, StandardFonts, LineCapStyle, BlendMode, PDFPage, PDFHexString, PDFString } = lib;
   const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const qIndex = new Map(items.map((q, i) => [q.id, { q, num: i + 1 }]));
   const fullIds = fullLabelMarkIds(doc.marks || []);
   const pages = pdfDoc.getPages();
+  const ctx = pdfDoc.context;
+  const now = PDFString.fromDate(new Date());
+  const hexText = (s) => PDFHexString.fromText(String(s ?? ""));
+  let seq = 0;
 
   const imageCache = new Map();
   const getImage = (filename) => {
@@ -336,33 +503,163 @@ async function annotateDoc(lib, pdfDoc, { base, doc, items, prefix, stampLines =
     if (!marks.length && !imgs.length && !stamp) continue;
 
     const page = pages[pi];
-    const { m: cm, W, H } = viewMatrix(page);
+    const { m: cm, W, H, rot } = viewMatrix(page);
     const unit = W / 1000; // style sizes are px at a 1000px-wide page (see RfiMarkStylePanel)
-    const svg = (d, opts) => page.drawSvgPath(d, { x: 0, y: H, ...opts }); // paths are y-down from the top-left
 
-    // Isolate the original content's graphics state, then draw in view space.
-    page.node.normalize();
-    const ctx = pdfDoc.context;
-    page.node.wrapContentStreams(
-      ctx.register(ctx.contentStream([pushGraphicsState()])),
-      ctx.register(ctx.contentStream([popGraphicsState()]))
-    );
-    page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...cm));
+    // View space (y-down px from the top-left, as the workspace saves it) → page user space.
+    const toUser = ([x, yDown]) => {
+      const y = H - yDown;
+      return [cm[0] * x + cm[2] * y + cm[4], cm[1] * x + cm[3] * y + cm[5]];
+    };
+    const userRect = (l, t, r, b) => {
+      const pts = [toUser([l, t]), toUser([r, t]), toUser([r, b]), toUser([l, b])];
+      const xs = pts.map((p) => p[0]);
+      const ys = pts.map((p) => p[1]);
+      return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    };
 
-    const drawImages = async (list) => {
+    /**
+     * Adds an annotation covering view box [l, t, r, b] whose appearance is
+     * what `draw({ page, svg })` paints — on a scratch page in view space, so
+     * the same y-down drawing code serves; its operators become the appearance
+     * form, mapped onto the real page by the view matrix.
+     */
+    const annotate = async ([l, t, r, b], draw, fields) => {
+      const scratch = PDFPage.create(pdfDoc);
+      scratch.setSize(W, H);
+      await draw({ page: scratch, svg: (d, opts) => scratch.drawSvgPath(d, { x: 0, y: H, ...opts }) });
+      const ops = scratch.contentStream ? scratch.contentStream.operators : [];
+      // The scratch page was never added to the page tree — drop it (and its stream) from the file.
+      if (scratch.contentStreamRef) ctx.delete(scratch.contentStreamRef);
+      ctx.delete(scratch.ref);
+      if (!ops.length) return null;
+      const ap = ctx.register(ctx.formXObject(ops, { BBox: [l, H - b, r, H - t], Matrix: cm, Resources: scratch.node.Resources() }));
+      const annot = ctx.obj({
+        Type: "Annot",
+        Rect: userRect(l, t, r, b),
+        F: 4, // Print
+        T: hexText(ANNOT_AUTHOR),
+        M: now,
+        CreationDate: now,
+        NM: hexText(`vs-${doc.id}-${pageNo}-${++seq}`),
+        AP: { N: ap },
+        ...fields,
+      });
+      const ref = ctx.register(annot);
+      page.node.addAnnot(ref);
+      return ref;
+    };
+
+
+    /** "Q1" tag in a placed item's top-left corner, like .rfi-mk-img-tag. */
+    const drawItemTag = (p, im, [l, t, r, b]) => {
+      const linked = im.question_id ? qIndex.get(im.question_id) : null;
+      if (!linked) return;
+      const tag = `${prefix}${linked.num}`;
+      const size = Math.max(6, 9 * unit);
+      const tw = bold.widthOfTextAtSize(tag, size) + size * 0.8;
+      const th = size * 1.5;
+      p.drawRectangle({ x: l, y: H - t - th, width: Math.min(tw, r - l), height: Math.min(th, b - t), color: rgb(0.86, 0.21, 0.27) });
+      p.drawText(tag, { x: l + size * 0.4, y: H - t - th + size * 0.42, size, font: bold, color: rgb(1, 1, 1) });
+    };
+
+    /** The client's "username · date time" line under a placed item whose box ends at `b` (like .rfi-mk-author). */
+    const authorLine = (im, baseSize) => {
+      const text = placedAuthorStamp(im);
+      if (!text) return null;
+      const size = baseSize * AUTHOR_STAMP_SCALE;
+      return { text: encodable(font, text), size, h: size * 1.75 };
+    };
+    // On a pale yellow backing (like .rfi-mk-author) so it reads over the drawing's linework.
+    const drawAuthorLine = (p, line, l, b) => {
+      if (!line) return;
+      const padX = line.size * 0.4;
+      const top = b + line.size * 0.15;
+      const boxH = line.size * 1.5;
+      p.drawRectangle({
+        x: l,
+        y: H - (top + boxH),
+        width: font.widthOfTextAtSize(line.text, line.size) + 2 * padX,
+        height: boxH,
+        color: hexColor(rgb, AUTHOR_STAMP_BG),
+        borderColor: hexColor(rgb, AUTHOR_STAMP_BORDER),
+        borderWidth: Math.max(0.5, line.size * 0.06),
+      });
+      p.drawText(line.text, { x: l + padX, y: H - (top + line.size * 1.08), size: line.size, font, color: hexColor(rgb, AUTHOR_STAMP_COLOR) });
+    };
+
+    /** A client's text note: its text wrapped to the note's width (red, on a pale backing, like .rfi-mk-note). */
+    const noteAnnot = async (im) => {
+      const size = Math.max(4 * unit, (im.font_size || NOTE_DEFAULT_FONT) * unit);
+      const pad = size * 0.35;
+      const lineH = size * 1.3;
+      const [l, t, w] = [im.x * W, im.y * H, im.w * W];
+      // Wrapped per paragraph, so the note's own line breaks are kept.
+      const lines = String(im.text || "")
+        .split("\n")
+        .flatMap((par) => (par.trim() ? wrapRuns([{ text: encodable(font, par), font }], size, Math.max(size, w - 2 * pad)) : [{ segs: [], w: 0 }]));
+      const b = t + Math.max(im.h * H, lines.length * lineH + 2 * pad);
+      const author = authorLine(im, size);
+      const textColor = hexColor(rgb, NOTE_COLOR);
+      await annotate(
+        [l, t, l + w, b + (author?.h || 0)],
+        ({ page: p }) => {
+          p.drawRectangle({ x: l, y: H - b, width: w, height: b - t, color: rgb(1, 1, 1), opacity: 0.85 });
+          lines.forEach((line, li) => {
+            let tx = l + pad;
+            const baseline = t + pad + li * lineH + (lineH - size * 0.925) / 2 + size * 0.718;
+            for (const seg of line.segs) {
+              p.drawText(seg.text, { x: tx, y: H - baseline, size, font: seg.font, color: textColor });
+              tx += seg.w;
+            }
+          });
+          drawItemTag(p, im, [l, t, l + w, b]);
+          drawAuthorLine(p, author, l, b);
+        },
+        {
+          Subtype: "FreeText",
+          Subj: hexText("Text note"),
+          Contents: hexText(`${im.text || ""}${author ? `\n— ${placedAuthorStamp(im)}` : ""}`),
+          DA: PDFString.of(`/Helv ${r3(size)} Tf ${rgbArray(NOTE_COLOR).map(r3).join(" ")} rg`),
+          F: im.locked ? 4 | 128 : 4, // Print (+ Locked)
+          ...(rot ? { Rotate: rot } : {}),
+        }
+      );
+    };
+
+    const imageAnnots = async (list) => {
       for (const im of list) {
+        if (isTextNote(im)) {
+          await noteAnnot(im);
+          continue;
+        }
+        let img;
         try {
-          const img = await getImage(im.filename);
-          page.drawImage(img, { x: im.x * W, y: H - (im.y + im.h) * H, width: im.w * W, height: im.h * H });
+          img = await getImage(im.filename);
         } catch (e) {
           console.error("[markup export] image skipped:", e);
+          continue;
         }
+        const [l, t, r, b] = [im.x * W, im.y * H, (im.x + im.w) * W, (im.y + im.h) * H];
+        const author = authorLine(im, NOTE_DEFAULT_FONT * unit);
+        await annotate([l, t, r, b + (author?.h || 0)], ({ page: p }) => {
+          p.drawImage(img, { x: l, y: H - b, width: r - l, height: b - t });
+          drawItemTag(p, im, [l, t, r, b]);
+          drawAuthorLine(p, author, l, b);
+        }, {
+          Subtype: "Stamp",
+          Name: "Image",
+          Subj: hexText("Image"),
+          ...(author ? { Contents: hexText(placedAuthorStamp(im)) } : {}),
+          F: im.locked ? 4 | 128 : 4, // Print (+ Locked)
+        });
       }
     };
 
     // Same stacking as the workspace: locked images under the marks, unlocked ones over them, labels on top.
-    await drawImages(imgs.filter((im) => im.locked));
+    await imageAnnots(imgs.filter((im) => im.locked));
 
+    // ── Mark boxes ─────────────────────────────────────────────────────────
     for (const m of marks) {
       const s = markStyle(m);
       const x = m.x * W;
@@ -370,21 +667,59 @@ async function annotateDoc(lib, pdfDoc, { base, doc, items, prefix, stampLines =
       const w = m.w * W;
       const h = m.h * H;
       const borderW = s.borderWidth * unit;
-      const box = {
-        color: hexColor(rgb, s.fillColor),
-        opacity: s.fillOpacity,
-        borderColor: hexColor(rgb, s.borderColor),
-        borderWidth: borderW,
-      };
       const outline = markBoxPath(s, x, y, w, h, unit);
-      svg(outline.d, { ...box, borderDashArray: outline.dash });
+      const cloud = s.borderStyle === "cloud" || s.borderStyle === "cloud-ellipse";
+      const ellipse = s.borderStyle === "cloud-ellipse" || s.borderStyle === "ellipse" || s.borderStyle === "ellipse-dashed";
+      const profile = isProfileShape(s.borderStyle);
+      const pad = borderW + (cloud ? s.cloudSize * unit : 0) + 2;
+      const info = qIndex.get(m.question_id);
+      await annotate(
+        [x - pad, y - pad, x + w + pad, y + h + pad],
+        ({ svg }) => {
+          // Fill and border separately, so only the fill is multiplied onto the page.
+          if (s.fillOpacity > 0) {
+            svg(outline.d, {
+              color: hexColor(rgb, s.fillColor),
+              opacity: s.fillOpacity,
+              blendMode: fillMultiplies(s) ? BlendMode.Multiply : BlendMode.Normal,
+            });
+          }
+          svg(outline.d, { borderColor: hexColor(rgb, s.borderColor), borderWidth: borderW, borderDashArray: outline.dash });
+        },
+        {
+          // Profiles are stamps: viewers keep a stamp's drawing as is, where they'd redraw a Square as a plain box.
+          Subtype: profile ? "Stamp" : ellipse ? "Circle" : "Square",
+          ...(profile ? { Name: "Profile" } : {}),
+          Subj: hexText(
+            profile ? PROFILE_SHAPES.find(([v]) => v === s.borderStyle)?.[1] || "Profile" : cloud ? "Cloud" : ellipse ? "Ellipse" : "Rectangle"
+          ),
+          // The question it marks — what the markups list / comment pane shows.
+          Contents: hexText(info ? `${prefix}${info.num}: ${info.q.text || ""}` : m.question_id ? `${prefix}?` : ""),
+          C: rgbArray(s.borderColor),
+          // Fill multiplied onto the drawing (as on screen), so it doesn't hide what's underneath
+          // when a viewer redraws the box itself (/BM is honoured by Bluebeam and PDF 2.0 readers).
+          ...(s.fillOpacity > 0
+            ? { IC: rgbArray(s.fillColor), ca: s.fillOpacity, ...(fillMultiplies(s) ? { BM: "Multiply" } : {}) }
+            : {}),
+          BS: { W: r3(borderW), S: outline.dash ? "D" : "S", ...(outline.dash ? { D: outline.dash.map(r3) } : {}) },
+          ...(cloud ? { BE: { S: "C", I: 1 } } : {}),
+          // The Rect has room around the box for the scallops and border; /RD says how much, so a
+          // viewer that redraws the cloud keeps it on the box instead of growing it to the Rect.
+          RD: [pad, pad, pad, pad].map(r3),
+        }
+      );
+    }
 
-      const { label, bend, from, end } = leaderLine(m, s, W, H);
-      if (!end) continue;
+    await imageAnnots(imgs.filter((im) => !im.locked));
+
+    /** Draws a leader line through `pts` with its end marker at the last one (px, y-down). */
+    const drawLeader = ({ page: p, svg }, s, pts) => {
       const lineW = s.lineWidth * unit;
+      const arrowLen = Math.max(6 * unit, lineW * 5);
+      const end = pts[pts.length - 1];
+      const from = pts[pts.length - 2];
       const lineColor = hexColor(rgb, s.lineColor);
-      const pts = [label, ...(bend ? [bend] : []), end];
-      svg(`M${pts.map((p) => p.join(",")).join(" L")}`, {
+      svg(`M${pts.map((pt) => pt.join(",")).join(" L")}`, {
         borderColor: lineColor,
         borderWidth: lineW,
         borderLineCap: LineCapStyle.Round,
@@ -392,19 +727,49 @@ async function annotateDoc(lib, pdfDoc, { base, doc, items, prefix, stampLines =
           s.lineStyle === "dashed" ? [lineW * 5, lineW * 3] : s.lineStyle === "dotted" ? [0, lineW * 2.5] : undefined,
       });
       if (s.lineEnd === "dot") {
-        page.drawCircle({ x: end[0], y: H - end[1], size: Math.max(2 * unit, lineW * 1.8), color: lineColor });
+        p.drawCircle({ x: end[0], y: H - end[1], size: Math.max(2 * unit, lineW * 1.8), color: lineColor });
       } else if (s.lineEnd === "arrow") {
         const a = Math.atan2(end[1] - from[1], end[0] - from[0]);
-        const len = Math.max(6 * unit, lineW * 5);
-        const pt = (da) => `${end[0] - len * Math.cos(a + da)},${end[1] - len * Math.sin(a + da)}`;
+        const pt = (da) => `${end[0] - arrowLen * Math.cos(a + da)},${end[1] - arrowLen * Math.sin(a + da)}`;
         svg(`M${end[0]},${end[1]} L${pt(0.45)} L${pt(-0.45)} Z`, { color: lineColor });
+      }
+    };
+
+    // ── Extra leader lines ─────────────────────────────────────────────────
+    // A FreeText callout holds only one line, so these are PolyLine annotations, under the labels.
+    for (const m of marks) {
+      const s = markStyle(m);
+      const lineW = s.lineWidth * unit;
+      const reach = Math.max(6 * unit, lineW * 5) + 2;
+      for (const { start, bend, end } of extraLeaderLines(m, s, W, H)) {
+        const pts = [start, ...(bend ? [bend] : []), end];
+        const xs = pts.map((p) => p[0]);
+        const ys = pts.map((p) => p[1]);
+        await annotate(
+          [Math.min(...xs) - reach, Math.min(...ys) - reach, Math.max(...xs) + reach, Math.max(...ys) + reach],
+          (target) => drawLeader(target, s, pts),
+          {
+            Subtype: "PolyLine",
+            Subj: hexText("Leader line"),
+            Vertices: pts.flatMap((p) => toUser(p)).map(r3),
+            LE: ["None", LINE_ENDING[s.lineEnd] || "None"],
+            C: rgbArray(s.lineColor),
+            ...(s.lineEnd === "none" ? {} : { IC: rgbArray(s.lineColor) }),
+            BS: {
+              W: r3(lineW),
+              S: s.lineStyle === "solid" ? "S" : "D",
+              ...(s.lineStyle === "solid" ? {} : { D: (s.lineStyle === "dashed" ? [lineW * 5, lineW * 3] : [lineW, lineW * 2]).map(r3) }),
+            },
+          }
+        );
       }
     }
 
-    await drawImages(imgs.filter((im) => !im.locked));
-
-    // Callout labels — laid out like .rfi-mk-label: bold "Qn"/"Pn", wrapped at labelWidth em when it carries the item text.
+    // ── Callout labels (with their leader lines) ───────────────────────────
+    // Laid out like .rfi-mk-label: bold "Qn"/"Pn", wrapped at labelWidth em when it carries the item text.
+    const labelBoxes = new Map(); // mark id → label box (view px), for the image links below
     for (const m of marks) {
+      if (!m.question_id) continue; // plain box, no label
       const s = markStyle(m);
       const info = qIndex.get(m.question_id);
       const full = fullIds.has(m.id) && info;
@@ -413,7 +778,8 @@ async function annotateDoc(lib, pdfDoc, { base, doc, items, prefix, stampLines =
       const padY = size * 0.17;
       const bw = Math.max(0.5, s.lineWidth * unit);
       const lineH = size * 1.3;
-      const runs = [{ text: encodable(bold, info ? `${prefix}${info.num}` : `${prefix}?`), font: bold }];
+      const tag = info ? `${prefix}${info.num}` : `${prefix}?`;
+      const runs = [{ text: encodable(bold, tag), font: bold }];
       if (full) runs.push({ text: encodable(font, `: ${info.q.text}`), font });
       // A resized label (label_w/h) has a fixed width and at least its set height, text centered vertically.
       const sized = m.label_w != null;
@@ -428,27 +794,92 @@ async function annotateDoc(lib, pdfDoc, { base, doc, items, prefix, stampLines =
       const side = labelSideOf(m, s);
       const left = side === "left" ? ax : side === "right" ? ax - bw2 : ax - bw2 / 2;
       const top = side === "top" ? ay : side === "bottom" ? ay - bh : ay - bh / 2;
+      labelBoxes.set(m.id, { x: left, y: top, w: bw2, h: bh });
 
-      svg(roundRectPath(left + bw / 2, top + bw / 2, bw2 - bw, bh - bw, size * 0.33), {
-        color: hexColor(rgb, s.labelBg),
-        borderColor: hexColor(rgb, s.lineStyle === "none" ? s.borderColor : s.lineColor),
-        borderWidth: bw,
-      });
-      const textColor = hexColor(rgb, s.textColor);
-      lines.forEach((line, li) => {
-        // Per-line offset for the style's text alignment within the label's inner width.
-        const spare = bw2 - inset - line.w;
-        let tx = left + bw + padX + (s.labelAlign === "center" ? spare / 2 : s.labelAlign === "right" ? spare : 0);
-        // Baseline: glyphs centered in the line box (Helvetica's ascent/descent ≈ 0.718/0.207 of the size).
-        const baseline = top + textTop + bw + padY + li * lineH + (lineH - size * 0.925) / 2 + size * 0.718;
-        for (const seg of line.segs) {
-          page.drawText(seg.text, { x: tx, y: H - baseline, size, font: seg.font, color: textColor });
-          tx += seg.w;
-        }
+      const { label, bend, end } = leaderLine(m, s, W, H);
+      const lineW = s.lineWidth * unit;
+      const arrowLen = Math.max(6 * unit, lineW * 5);
+      const linePts = end ? [label, ...(bend ? [bend] : []), end] : [];
+      // Bounds: the label box plus the leader line and its end marker.
+      const reach = Math.max(arrowLen, lineW * 2) + 2;
+      const xs = [left, left + bw2, ...linePts.map((p) => p[0] - reach), ...linePts.map((p) => p[0] + reach)];
+      const ys = [top, top + bh, ...linePts.map((p) => p[1] - reach), ...linePts.map((p) => p[1] + reach)];
+      const bbox = [Math.min(...xs) - bw, Math.min(...ys) - bw, Math.max(...xs) + bw, Math.max(...ys) + bw];
+
+      const draw = ({ page: p, svg }) => {
+        if (end) drawLeader({ page: p, svg }, s, linePts);
+        svg(roundRectPath(left + bw / 2, top + bw / 2, bw2 - bw, bh - bw, size * 0.33), {
+          color: hexColor(rgb, s.labelBg),
+          borderColor: hexColor(rgb, s.labelBorder),
+          borderWidth: bw,
+        });
+        const textColor = hexColor(rgb, s.textColor);
+        lines.forEach((line, li) => {
+          // Per-line offset for the style's text alignment within the label's inner width.
+          const spare = bw2 - inset - line.w;
+          let tx = left + bw + padX + (s.labelAlign === "center" ? spare / 2 : s.labelAlign === "right" ? spare : 0);
+          // Baseline: glyphs centered in the line box (Helvetica's ascent/descent ≈ 0.718/0.207 of the size).
+          const baseline = top + textTop + bw + padY + li * lineH + (lineH - size * 0.925) / 2 + size * 0.718;
+          for (const seg of line.segs) {
+            p.drawText(seg.text, { x: tx, y: H - baseline, size, font: seg.font, color: textColor });
+            tx += seg.w;
+          }
+        });
+      };
+
+      // Text box inside the annotation's Rect (/RD), in user space.
+      const rect = userRect(...bbox);
+      const box = userRect(left, top, left + bw2, top + bh);
+      const textRgb = rgbArray(s.textColor);
+      await annotate(bbox, draw, {
+        Subtype: "FreeText",
+        IT: end ? "FreeTextCallout" : "FreeText",
+        // Callout line: the point it marks, the bend (if any), then where it meets the label.
+        ...(end ? { CL: [...toUser(end), ...(bend ? toUser(bend) : []), ...toUser(label)].map(r3), LE: LINE_ENDING[s.lineEnd] || "None" } : {}),
+        Subj: hexText("Callout"),
+        Contents: hexText(full ? `${tag}: ${info.q.text}` : tag),
+        DA: PDFString.of(`/Helv ${r3(size)} Tf ${textRgb.map(r3).join(" ")} rg`),
+        DS: PDFString.of(`font: Helvetica ${r3(size)}pt; text-align:${s.labelAlign || "left"}; color:${s.textColor}`),
+        Q: TEXT_ALIGN_Q[s.labelAlign] ?? 0,
+        C: rgbArray(s.labelBg),
+        BS: { W: r3(bw), S: "S" },
+        RD: [box[0] - rect[0], box[1] - rect[1], rect[2] - box[2], rect[3] - box[3]].map((v) => r3(Math.max(0, v))),
+        ...(rot ? { Rotate: rot } : {}),
       });
     }
 
-    // Page-details stamp, on top of everything — same box as the workspace's .rfi-mk-stamp.
+    // ── Lines from placed images to the question they're connected to ───────
+    for (const im of imgs) {
+      const link = imageLink(im, marks, W, H, labelBoxes);
+      if (!link) continue;
+      const s = imageLinkStyle(link.mark);
+      const lineW = s.lineWidth * unit;
+      const reach = Math.max(6 * unit, lineW * 5) + 2;
+      const pts = [link.start, ...(link.bend ? [link.bend] : []), link.end];
+      const info = qIndex.get(im.question_id);
+      const xs = pts.map((p) => p[0]);
+      const ys = pts.map((p) => p[1]);
+      await annotate(
+        [Math.min(...xs) - reach, Math.min(...ys) - reach, Math.max(...xs) + reach, Math.max(...ys) + reach],
+        (target) => drawLeader(target, s, pts),
+        {
+          Subtype: "PolyLine",
+          Subj: hexText("Image link"),
+          Contents: hexText(info ? `${prefix}${info.num}: ${info.q.text || ""}` : ""),
+          Vertices: pts.flatMap((p) => toUser(p)).map(r3),
+          LE: ["None", LINE_ENDING[s.lineEnd] || "None"],
+          C: rgbArray(s.lineColor),
+          ...(s.lineEnd === "none" ? {} : { IC: rgbArray(s.lineColor) }),
+          BS: {
+            W: r3(lineW),
+            S: s.lineStyle === "solid" ? "S" : "D",
+            ...(s.lineStyle === "solid" ? {} : { D: (s.lineStyle === "dashed" ? [lineW * 5, lineW * 3] : [lineW, lineW * 2]).map(r3) }),
+          },
+        }
+      );
+    }
+
+    // ── Page-details stamp, on top of everything — same box as the workspace's .rfi-mk-stamp ──
     if (stamp) {
       const u = pageStampUnit(W, H);
       const size = PAGE_STAMP.fontSize * u;
@@ -460,24 +891,38 @@ async function annotateDoc(lib, pdfDoc, { base, doc, items, prefix, stampLines =
       const saved = savedPageStamp(doc.stamps, pageNo);
       const left = clamp(saved ? saved.x * W : W - PAGE_STAMP.margin * u - boxW, 0, Math.max(0, W - boxW));
       const top = clamp(saved ? saved.y * H : PAGE_STAMP.margin * u, 0, Math.max(0, H - boxH));
-      page.drawRectangle({
-        x: left + bw / 2,
-        y: H - top - boxH + bw / 2,
-        width: boxW - bw,
-        height: boxH - bw,
-        color: hexColor(rgb, PAGE_STAMP.fill),
-        borderColor: hexColor(rgb, PAGE_STAMP.border),
-        borderWidth: bw,
-      });
-      const textColor = hexColor(rgb, PAGE_STAMP.text);
-      lines.forEach((l, li) => {
-        const baseline = top + bw + PAGE_STAMP.padY * u + li * lineH + (lineH - size * 0.925) / 2 + size * 0.718;
-        const tw = font.widthOfTextAtSize(l, size);
-        page.drawText(l, { x: left + (boxW - tw) / 2, y: H - baseline, size, font, color: textColor });
-      });
+      await annotate(
+        [left, top, left + boxW, top + boxH],
+        ({ page: p }) => {
+          p.drawRectangle({
+            x: left + bw / 2,
+            y: H - top - boxH + bw / 2,
+            width: boxW - bw,
+            height: boxH - bw,
+            color: hexColor(rgb, PAGE_STAMP.fill),
+            borderColor: hexColor(rgb, PAGE_STAMP.border),
+            borderWidth: bw,
+          });
+          const textColor = hexColor(rgb, PAGE_STAMP.text);
+          lines.forEach((l, li) => {
+            const baseline = top + bw + PAGE_STAMP.padY * u + li * lineH + (lineH - size * 0.925) / 2 + size * 0.718;
+            const tw = font.widthOfTextAtSize(l, size);
+            p.drawText(l, { x: left + (boxW - tw) / 2, y: H - baseline, size, font, color: textColor });
+          });
+        },
+        {
+          Subtype: "FreeText",
+          IT: "FreeText",
+          Subj: hexText("Page Details"),
+          Contents: hexText(stamp.join("\r")),
+          DA: PDFString.of(`/Helv ${r3(size)} Tf ${rgbArray(PAGE_STAMP.text).map(r3).join(" ")} rg`),
+          Q: 1,
+          C: rgbArray(PAGE_STAMP.fill),
+          BS: { W: r3(bw), S: "S" },
+          ...(rot ? { Rotate: rot } : {}),
+        }
+      );
     }
-
-    page.pushOperators(popGraphicsState());
   }
 }
 
@@ -776,15 +1221,14 @@ function saveBlob(blob, filename) {
 const safeName = (s) => String(s || "").replace(/[\\/:*?"<>|]+/g, "_").trim() || "Markup";
 
 /**
- * Builds and downloads the marked-up PDF for `record` (an RFI or Change
+ * Builds the marked-up PDF → { blob, filename } for `record` (an RFI or Change
  * Order, per `kind` — see markupKinds.js): each of `docs` (from GET
  * {apiPath}/markups) with its marks drawn in; several docs are combined into
  * one file, in order, behind a branded cover page (see addCoverPages).
  * `clientName` / `linkedSubmissions` come from that same GET's `client_name` /
  * `linked_submissions`; when not given they're fetched here.
  */
-export async function downloadMarkup(kind, record, docs, { clientName, linkedSubmissions, applicationDefaults } = {}) {
-  if (!docs?.length) throw new Error(kind.noDocsError);
+async function buildMarkup(kind, record, docs, { clientName, linkedSubmissions, applicationDefaults } = {}) {
   const base = kind.apiPath(record);
   if (clientName === undefined || linkedSubmissions === undefined) {
     let info = {};
@@ -798,25 +1242,25 @@ export async function downloadMarkup(kind, record, docs, { clientName, linkedSub
   }
   const lib = await loadPdfLib();
   const items = kind.items(record);
-  // Answered questions are left out of the export — drop their marks from the drawings too.
-  const answeredIds = new Set(items.filter((q) => q.response_received_date).map((q) => q.id));
   const annotated = [];
   for (const doc of docs) {
     const res = await fetchBytes(`${API_URL}${base}/markups/${doc.id}/file`);
     const pdfDoc = await lib.PDFDocument.load(await res.arrayBuffer(), { ignoreEncryption: true });
     await annotateDoc(lib, pdfDoc, {
       base,
-      doc: { ...doc, marks: (doc.marks || []).filter((m) => !answeredIds.has(m.question_id)) },
+      // Every mark is exported, answered questions' included: each cloud and its callout label stay
+      // on the drawing as editable annotations (movable in Acrobat / Bluebeam).
+      doc,
       items,
       prefix: kind.prefix,
       // Page numbers count within each uploaded PDF, as in the workspace.
-      stampLines: (pageNo, total) => pageStampLines(kind, record, pageNo, total),
+      stampLines: (pageNo, total) => pageStampLines(kind, record, pageNo, total, doc.stamp_settings),
     });
     annotated.push(pdfDoc);
   }
 
   let out = annotated[0];
-  if (annotated.length > 1) {
+  if (annotated.length !== 1) {
     out = await lib.PDFDocument.create();
     for (const d of annotated) (await out.copyPages(d, d.getPageIndices())).forEach((p) => out.addPage(p));
   }
@@ -840,12 +1284,24 @@ export async function downloadMarkup(kind, record, docs, { clientName, linkedSub
   const bytes = await out.save();
   // A kind with a fixed `fileName` (RFIs) uses it as-is; otherwise base + source PDF name.
   if (cover.fileName) {
-    saveBlob(new Blob([bytes], { type: "application/pdf" }), `${safeName(cover.fileName)}.pdf`);
-    return;
+    return { blob: new Blob([bytes], { type: "application/pdf" }), filename: `${safeName(cover.fileName)}.pdf` };
   }
   const fileBase = safeName(cover.fileBase);
   const name = docs.length === 1 ? `${fileBase} - ${safeName(docs[0].original_name.replace(/\.pdf$/i, ""))}` : fileBase;
-  saveBlob(new Blob([bytes], { type: "application/pdf" }), `${name} (markup).pdf`);
+  return { blob: new Blob([bytes], { type: "application/pdf" }), filename: `${name} (markup).pdf` };
+}
+
+/** Builds (see buildMarkup) and downloads the marked-up PDF. */
+export async function downloadMarkup(kind, record, docs, opts) {
+  if (!docs?.length) throw new Error(kind.noDocsError);
+  const { blob, filename } = await buildMarkup(kind, record, docs, opts);
+  saveBlob(blob, filename);
+}
+
+/** An RFI's PDF as { blob, filename }, for emailing. With no marked-up drawings it's just the
+ * cover page(s), which list the questions. */
+export function buildRfiMarkup(rfi, docs, opts) {
+  return buildMarkup(RFI_MARKUP, rfi, docs, opts);
 }
 
 /** downloadMarkup for an RFI (kept for existing callers). */

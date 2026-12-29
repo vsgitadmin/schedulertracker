@@ -1,25 +1,29 @@
 const createSafeRouter = require("../utils/safeRouter");
 const { Rfi, Record, CompletedLog, ChangeOrder } = require("../models");
-const { requireRole } = require("../middleware/auth");
+const { requireRole, viewerOf } = require("../middleware/auth");
 const { loadRecords, belongsTo } = require("../services/recordVisibility");
 const { getAccessUsers } = require("../services/userHelpers");
 const statusEngine = require("../services/statusEngine");
 const { computeRfiStatus, isRfiApproved, isRfiAnswered, REMINDER_AFTER_DAYS } = require("./rfis");
+const { filterChangeOrdersForViewer } = require("./changeOrders");
 
 /**
  * The Reminders page (client app/reminders):
  *  - RFI Reminder: submissions due within RFI_DUE_WINDOW_DAYS working days (or
  *    overdue) that still have an RFI awaiting a reply, one row per submission
  *    listing those RFIs.
- *  - Pending Fab Submission: FAB / FIELD USE / REVISION submissions that still
- *    aren't completed (on hold included), whatever their planned submission
- *    date, with the BFA date of the OFA(s) they follow up on.
+ *  - Pending Fab Submission: OFA / Reapproval submissions with a BFA received date that no
+ *    FAB / FIELD USE / REVISION submission is linked to yet, longest waiting first.
  *  - RFI Approval (admins only, `approval`): every RFI awaiting admin
  *    approval, one row per RFI.
+ *  - Email Approval (admins only, `email_approval`): every RFI email to a client waiting for an
+ *    admin to approve it (rfis.js "Email to client"), one row per RFI.
  *  - CO Client Approval (admins only, `co_approval`): every Change Order not yet
  *    approved by the client (not voided, not auto-created), one row per CO.
+ *  - CO Client Response (`co_response`): every Change Order the client rejected or asked
+ *    to revise and resubmit (their latest answer), one row per CO, team-scoped.
  *
- * The page splits both lists by planned date: today or later by default, past
+ * The page splits the RFI Reminder list by planned date: today or later by default, past
  * dates behind "Show previous".
  *
  * Both lists follow the caller's record visibility (loadRecords), further limited
@@ -31,6 +35,8 @@ const REMINDER_ROLES = ["admin", "management", "team_lead"];
 
 // Mirrors FAB_TYPES in routes/records.js / client/src/lib/projectLifecycle.js.
 const FAB_TYPES = new Set(["FAB", "FIELD USE", "REVISION"]);
+// Approval submissions a FAB can be linked to (mirrors LINKABLE_TYPE_RE in routes/records.js).
+const APPROVAL_TYPE_RE = /^\s*(OFA|REAPPROVAL)\s*$/i;
 
 // A submission with a pending RFI shows up on the RFI Reminder list this many
 // working days (Mon-Fri) before its planned submission date (and stays there
@@ -87,7 +93,7 @@ const byOldest = (a, b) => b.days_pending - a.days_pending;
 
 /** GET /api/reminders — the RFI Reminder list (see the header comment). */
 router.get("/", requireRole(...REMINDER_ROLES), async (req, res) => {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const today = statusEngine.todayUTC();
   const accessUsers = await getAccessUsers(username, role);
   const accessLower = accessUsers && accessUsers.map((u) => u.toLowerCase());
@@ -136,49 +142,36 @@ router.get("/", requireRole(...REMINDER_ROLES), async (req, res) => {
     .map((row) => ({ ...row, rfis: row.rfis.sort(byOldest) }))
     .sort((a, b) => a.days_until_due - b.days_until_due);
 
-  // ── Pending Fab Submission — a FAB-group submission that's still not
-  // completed (or sitting on hold). daysOverdue is negative when it's upcoming.
-  const pendingFab = [];
-  for (const r of records) {
-    if (r.archived || r.tag.startsWith("completed")) continue;
-    if (!FAB_TYPES.has(r.submission_type.toUpperCase())) continue;
-    const due = statusEngine.parseDate(r.due_date_raw);
-    if (!due) continue;
-    pendingFab.push({ rec: r, daysOverdue: workingDaysBetween(due, today) });
+  // ── Pending Fab Submission — an OFA / Reapproval whose BFA has been received
+  // but that no FAB-group submission is linked to yet (scheduled or completed
+  // alike). Only these types can be linked from a follow-up submission
+  // (records.js resolveLinkedOfaIds). The reminder goes away as soon as any
+  // FAB / FIELD USE / REVISION submission links it.
+  const bfaOfas = records.filter((r) => !r.archived && r.bfa_received_date && APPROVAL_TYPE_RE.test(r.submission_type));
+  const bfaOfaIds = bfaOfas.map((r) => Number(r.id));
+  // Look the links up directly (not through the caller's visibility) so a FAB
+  // raised by another team, or one only left in the Completed Log, still counts.
+  const fabTypeFilter = { $in: [...FAB_TYPES].map((t) => new RegExp(`^\\s*${t}\\s*$`, "i")) };
+  const linkedIds = new Set();
+  for (const model of [Record, CompletedLog]) {
+    const linked = await model.find({ linkedOfaIds: { $in: bfaOfaIds }, submissionType: fabTypeFilter }).select("linkedOfaIds").lean();
+    for (const l of linked) for (const id of l.linkedOfaIds || []) linkedIds.add(Number(id));
   }
-  // The BFA date lives on the linked OFA — look those up directly so an OFA
-  // outside the caller's visibility (or past the completed grace period)
-  // still shows its date.
-  const ofaIds = [...new Set(pendingFab.flatMap(({ rec }) => rec.linked_ofa_ids.map(Number)))];
-  const ofas = new Map(
-    (await Record.find({ legacyId: { $in: ofaIds } }).select("legacyId submissionName bfaReceivedDate").lean()).map((o) => [o.legacyId, o])
-  );
-  // …or, once its live Record is gone, only in the Completed Log (which keeps its BFA date too).
-  const archivedOfaIds = ofaIds.filter((id) => !ofas.has(id));
-  if (archivedOfaIds.length) {
-    for (const e of await CompletedLog.find({ recordId: { $in: archivedOfaIds } }).select("recordId submissionName bfaReceivedDate").lean()) {
-      if (!ofas.has(e.recordId)) ofas.set(e.recordId, { legacyId: e.recordId, submissionName: e.submissionName, bfaReceivedDate: e.bfaReceivedDate });
-    }
-  }
-  const fabRows = pendingFab
-    .map(({ rec, daysOverdue }) => ({
-      key: rec.id,
-      record_id: rec.id,
-      project: rec.project,
-      submission_name: rec.submission_name,
-      submission_type: rec.submission_type,
-      planned_date: rec.due_date_raw,
-      tentative_date: !!rec.tentative_date,
-      days_overdue: daysOverdue,
-      on_hold: rec.tag === "hold",
-      hold_reason: rec.tag === "hold" ? rec.hold_text : "",
-      no_ofa_reason: rec.no_ofa_reason,
-      ofas: rec.linked_ofa_ids
-        .map((id) => ofas.get(Number(id)))
-        .filter(Boolean)
-        .map((o) => ({ id: String(o.legacyId), submission_name: o.submissionName || "", bfa_received_date: statusEngine.fmtDateOnlyISO(o.bfaReceivedDate) })),
-    }))
-    .sort((a, b) => b.days_overdue - a.days_overdue);
+  const fabRows = bfaOfas
+    .filter((r) => !linkedIds.has(Number(r.id)))
+    .map((rec) => {
+      const bfa = statusEngine.parseDate(rec.bfa_received_date);
+      return {
+        key: rec.id,
+        record_id: rec.id,
+        project: rec.project,
+        submission_name: rec.submission_name,
+        submission_type: rec.submission_type,
+        bfa_received_date: rec.bfa_received_date,
+        days_since_bfa: bfa ? Math.max(0, workingDaysBetween(bfa, today)) : 0,
+      };
+    })
+    .sort((a, b) => b.days_since_bfa - a.days_since_bfa);
 
   // ── RFI Approval (admins only) — every RFI still waiting on an admin's
   // approval, whatever its submissions' dates. One row per RFI, longest waiting first.
@@ -197,6 +190,27 @@ router.get("/", requireRole(...REMINDER_ROLES), async (req, res) => {
           created_by: rfi.createdBy || "",
           question_count: questions.length,
           open_question_count: questions.filter((q) => !q.responseReceivedDate).length,
+        };
+      })
+      .sort(byOldest);
+  }
+
+  // ── Email Approval (admins only) — RFI emails staff asked to send to the client.
+  let emailApprovalRows;
+  if (role === "admin") {
+    const waiting = await Rfi.find({ "clientEmail.status": "Pending" }).select("-markupDocs").lean();
+    emailApprovalRows = waiting
+      .map((rfi) => {
+        const { to, requestedBy, requestedAt } = rfi.clientEmail;
+        const since = statusEngine.parseDate(requestedAt);
+        return {
+          ...toRfiChip(rfi, today),
+          key: String(rfi._id),
+          project: rfi.project || "",
+          to: (to || []).join(", "),
+          requested_by: requestedBy || "",
+          requested_at: requestedAt ? new Date(requestedAt).toISOString() : "",
+          days_pending: since ? Math.max(0, statusEngine.daysBetween(today, since)) : 0,
         };
       })
       .sort(byOldest);
@@ -237,12 +251,55 @@ router.get("/", requireRole(...REMINDER_ROLES), async (req, res) => {
       .sort(byOldest);
   }
 
+  // ── CO Client Response — Change Orders whose client's latest answer (client portal,
+  // clientPortal.js POST /change-orders/:id/respond) is Rejected or Revise & Resubmit:
+  // waiting on us. Same team scoping as the project page's CO list. A row clears once the
+  // client answers again (an approval, or another answer). `revised_*` says whether the CO
+  // has been edited since — a client's own answer also bumps updatedAt, but never after itself.
+  // One row per CO, longest waiting since the answer first.
+  const answeredCos = await ChangeOrder.find({
+    voided: { $ne: true },
+    clientApproved: { $ne: true },
+    "clientResponses.decision": { $in: ["Rejected", "Revise"] },
+  })
+    .select("project coNumber team date changeType currency total createdBy clientResponses updatedBy updatedAt")
+    .lean();
+  const coResponseRows = (await filterChangeOrdersForViewer(answeredCos, username, role))
+    .map((co) => {
+      const latest = (co.clientResponses || [])[co.clientResponses.length - 1];
+      if (!latest || !["Rejected", "Revise"].includes(latest.decision)) return null;
+      const at = latest.at ? new Date(latest.at) : null;
+      const revised = !!(at && co.updatedAt && new Date(co.updatedAt) > at);
+      return {
+        key: String(co._id),
+        id: String(co._id),
+        project: co.project || "",
+        co_number: co.coNumber || "",
+        team: co.team || "",
+        change_type: co.changeType || "",
+        currency: co.currency || "USD",
+        total: co.total ?? 0,
+        created_by: co.createdBy || "",
+        decision: latest.decision,
+        comment: latest.comment || "",
+        responded_by: latest.by || "",
+        responded_at: at ? at.toISOString() : "",
+        days_pending: at ? Math.max(0, statusEngine.daysBetween(today, statusEngine.parseDate(statusEngine.fmtDateOnlyISO(at)))) : 0,
+        revised_by: revised ? co.updatedBy || "" : "",
+        revised_at: revised ? new Date(co.updatedAt).toISOString() : "",
+      };
+    })
+    .filter(Boolean)
+    .sort(byOldest);
+
   res.json({
+    co_response: coResponseRows,
     threshold_days: REMINDER_AFTER_DAYS,
     rfi_window_days: RFI_DUE_WINDOW_DAYS,
     rfi: rfiRows,
     fab: fabRows,
     ...(approvalRows ? { approval: approvalRows } : {}),
+    ...(emailApprovalRows ? { email_approval: emailApprovalRows } : {}),
     ...(coApprovalRows ? { co_approval: coApprovalRows } : {}),
   });
 });

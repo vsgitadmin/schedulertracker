@@ -21,7 +21,7 @@ export function fmtMarkupDate(iso) {
 const RFI_TYPE_PREFIX = {
   RFI: "RFI",
   Clarification: "CLR",
-  "BFA Clarification": "BFA",
+  "BFA Clarification": "BFA CLR",
   "Field Verification": "FV",
   "GC to Verify": "GCV",
   "Technical Query": "TQ",
@@ -29,12 +29,18 @@ const RFI_TYPE_PREFIX = {
   Other: "OTH",
 };
 
-/** "RFI#12" / "BFA#01" / "CLR#3"… by type. A number typed with its own prefix
+/** "RFI" / "CLR" / "BFA CLR"… — the short label prefix for an RFI's type. */
+export const rfiTypePrefix = (rfi) => RFI_TYPE_PREFIX[rfi.type] || "RFI";
+
+/** An RFI's number without a "#" the user typed in front ("#23" → "23"), so labels don't read "##23". */
+export const rfiNumberText = (rfi) => String(rfi.rfi_number || "").trim().replace(/^#+\s*/, "");
+
+/** "RFI#12" / "BFA CLR#01" / "CLR#01.1"… by type. A number typed with its own prefix
  * (e.g. "RFI-001") is used as-is; no number → "". */
 function rfiNumberLabel(rfi) {
-  const num = String(rfi.rfi_number || "").trim();
+  const num = rfiNumberText(rfi);
   if (!num) return "";
-  if (!/^\d+$/.test(num)) return num;
+  if (!/^\d/.test(num)) return num;
   const prefix = RFI_TYPE_PREFIX[rfi.type] || "RFI";
   return `${prefix}#${num}`;
 }
@@ -45,12 +51,21 @@ function fmtStampDate(iso) {
   return m ? `${m[2]}-${m[3]}-${m[1].slice(2)}` : "";
 }
 
-/** Page-details stamp lines above "Page No: n OF N": project, "Clarification#22", date. */
-function rfiPageStampLines(rfi) {
+/** The stamp lines generated from the RFI itself: { project, label: "Clarification#22", date: "MM-DD-YY" }. */
+export function rfiPageStampDefaults(rfi) {
   const type = rfi.type || "RFI";
   const num = String(rfi.rfi_number || "").trim();
-  const typeNo = !num ? type : /^\d+$/.test(num) ? `${type}#${num}` : `${type} ${num}`;
-  return [rfi.project, typeNo, fmtStampDate(rfi.date)].filter(Boolean);
+  const label = !num ? type : /^\d+$/.test(num) ? `${type}#${num}` : `${type} ${num}`;
+  return { project: rfi.project || "", label, date: fmtStampDate(rfi.date) };
+}
+
+/** Page-details stamp lines above "Page No: n OF N": project, "Clarification#22", date. A line
+ * typed in the PDF's stamp settings replaces its generated one; blank lines stay generated, so
+ * changing the RFI's type/number/date still updates them. */
+function rfiPageStampLines(rfi, settings) {
+  const auto = rfiPageStampDefaults(rfi);
+  const pick = (k) => String(settings?.[k] || "").trim() || auto[k];
+  return [pick("project"), pick("label"), pick("date")].filter(Boolean);
 }
 
 export const RFI_MARKUP = {
@@ -64,18 +79,20 @@ export const RFI_MARKUP = {
   addPath: "questions", // POST {apiPath}/questions { text } → { question_id }
   addedIdKey: "question_id",
   hasResponses: true, // per-question "Receive response" in the sidebar
-  canEditItems: false, // questions are edited on the RFI form
+  hasStatusNote: true, // the RFI's free-text Status, editable at the top of the sidebar (PUT {apiPath}/status-note)
+  canEditItems: true, // questions are edited/removed in the sidebar (PUT/DELETE {apiPath}/questions/:id)
   // Page-details stamp on every page (draggable; drawn in the export too) — see PAGE_STAMP in rfiMarkupExport.js.
   pageStamp: rfiPageStampLines,
+  hasDetailsEdit: true, // Internal/External, Type, Addressed To, number and title editable in the sidebar (PUT {apiPath}/details)
   title: (rfi) => rfi.title,
   pill: (rfi) => rfi.type,
   subtitle: "Link each question to its answer on the drawings",
-  hintPick: "Pick a question on the left, then mark its answer on the drawing.",
+  hintPick: "Drag to draw a box, or pick a question on the left first to link the box to it.",
   hintBox: (tag) => `Drag a box around the answer to ${tag}.`,
   hintText: (tag) => `Highlight the answer text to ${tag}.`,
   textNeedsItem: "Pick a question on the left first, then select its answer.",
   emptyItems: "This RFI has no questions.",
-  emptyDocs: { edit: "Upload a PDF above to start marking up this RFI.", view: "No PDFs have been marked up for this RFI yet." },
+  emptyDocs: { edit: "Upload a PDF or attach an image above to start marking up this RFI.", view: "No PDFs have been marked up for this RFI yet." },
   noDocsError: "This RFI has no marked-up PDFs.",
   cover: (rfi, { clientName, dueText }) => {
     const type = rfi.type || "RFI";
@@ -111,10 +128,17 @@ export const RFI_MARKUP = {
       fileBase: [rfi.rfi_number, rfi.title].filter(Boolean).join(" - "),
       // Full download name: "Project Name - RFI#12 - Title" (CLR# for clarifications).
       fileName: [rfi.project, rfiNumberLabel(rfi), rfi.title].filter(Boolean).join(" - "),
-      creator: "Schedule Tracker - RFI Markup",
+      creator: "Project One - RFI Markup",
     };
   },
   dueDate: (rfi) => rfi.expected_response_date,
+};
+
+/** An RFI's markups as the client portal reads them: same content, through the API path a client login may use. */
+export const CLIENT_RFI_MARKUP = {
+  ...RFI_MARKUP,
+  apiPath: (rfi) => `/client-portal/rfis/${rfi.id}`,
+  subtitle: "Where each question applies on the drawings",
 };
 
 const coTitle = (co) => `Change Order #${co.co_number}${co.change_type ? ` — ${co.change_type}` : ""}`;
@@ -134,12 +158,12 @@ export const CHANGE_ORDER_MARKUP = {
   title: coTitle,
   pill: () => "Change Order",
   subtitle: "Connect each point to where it applies on the drawings",
-  hintPick: "Pick a point on the left (or add one), then mark where it applies on the drawing.",
+  hintPick: "Drag to draw a box, or pick a point on the left first to link the box to it.",
   hintBox: (tag) => `Drag a box around the area for ${tag}.`,
   hintText: (tag) => `Highlight the text for ${tag}.`,
   textNeedsItem: "Pick a point on the left first, then select the text it applies to.",
   emptyItems: "No points yet — add one, then mark where it applies on the drawings.",
-  emptyDocs: { edit: "Upload a PDF above to start marking up this change order.", view: "No PDFs have been marked up for this change order yet." },
+  emptyDocs: { edit: "Upload a PDF or attach an image above to start marking up this change order.", view: "No PDFs have been marked up for this change order yet." },
   noDocsError: "This change order has no marked-up PDFs.",
   cover: (co, { clientName }) => ({
     heading: "CHANGE ORDER MARKUP PACKAGE",
@@ -161,7 +185,7 @@ export const CHANGE_ORDER_MARKUP = {
     footer: [co.project, `CO #${co.co_number}`, co.change_type],
     docTitle: `CO ${co.co_number}${co.change_type ? ` ${co.change_type}` : ""} - Markup`,
     fileBase: [`CO${co.co_number}`, co.change_type].filter(Boolean).join(" - "),
-    creator: "Schedule Tracker - Change Order Markup",
+    creator: "Project One - Change Order Markup",
   }),
   // Front page(s) of the markup package: the same Change Order application PDF as
   // "Download application" (saved details over the project defaults), instead of

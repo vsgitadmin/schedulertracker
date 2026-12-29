@@ -14,17 +14,23 @@ function writeLog(action, detail = "", user = "web", project) {
   ActivityLog.create(doc).catch((e) => console.error("[LOG ERROR]", e.message));
 }
 
-/** Fire-and-forget, mirrors app.py's push_notification(). */
-function pushNotification(action, detail, user) {
+/** Fire-and-forget, mirrors app.py's push_notification(). `roles` limits who sees it
+ * (e.g. ["admin"]); empty = every role with the notification bell. */
+function pushNotification(action, detail, user, roles = []) {
   const id = uuidv4().slice(0, 16);
-  Notification.create({ _id: id, action, detail, byUser: user, seenBy: [] }).catch((e) =>
+  Notification.create({ _id: id, action, detail, byUser: user, seenBy: [], roles }).catch((e) =>
     console.error("[NOTIF ERROR]", e.message)
   );
 }
 
-async function getUnseenCount(username = "") {
+/** Mongo filter for the notifications a role may see (see Notification.roles). */
+function visibleToRole(role) {
+  return { $or: [{ roles: { $exists: false } }, { roles: { $size: 0 } }, { roles: role }] };
+}
+
+async function getUnseenCount(username = "", role = "") {
   try {
-    return await Notification.countDocuments({ seenBy: { $ne: username } });
+    return await Notification.countDocuments({ seenBy: { $ne: username }, ...visibleToRole(role) });
   } catch {
     return 0;
   }
@@ -69,6 +75,7 @@ function buildUpdateDetail(rid, before, after) {
 module.exports = {
   writeLog,
   pushNotification,
+  visibleToRole,
   getUnseenCount,
   markSeenForUser,
   markAllSeenForUser,

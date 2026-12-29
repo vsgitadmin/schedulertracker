@@ -27,11 +27,15 @@ const GAP = 2;
 
 const fmtPct = (v) => `${Math.round(v * 100) / 100}%`;
 
-/** `format` writes a slice value (percent by default); `bare` drops the card frame and heading, for use inside another panel. */
-export default function ProgressPieChart({ title, subtitle, stage, format = fmtPct, bare = false }) {
+/**
+ * `format` writes a slice value (percent by default); `bare` drops the card frame and heading, for use inside another panel.
+ * `slices` swaps in other slices (same shape as PIE_SLICES) and `center` ({ label, value }) is what the
+ * middle shows when nothing is hovered (the first slice otherwise); `totalRow` adds it as a legend row too.
+ */
+export default function ProgressPieChart({ title, subtitle, stage, format = fmtPct, bare = false, slices = PIE_SLICES, center, totalRow = false }) {
   const [hover, setHover] = useState(null);
 
-  const values = PIE_SLICES.map((s) => ({ ...s, value: Math.max(0, Number(stage?.[s.key]) || 0) }));
+  const values = slices.map((s) => ({ ...s, value: Math.max(0, Number(stage?.[s.key]) || 0) }));
   const total = values.reduce((sum, s) => sum + s.value, 0);
   const overBy = Math.max(0, -(Number(stage?.yet_to_schedule) || 0));
   const drawn = values.filter((s) => s.value > 0);
@@ -44,7 +48,7 @@ export default function ProgressPieChart({ title, subtitle, stage, format = fmtP
     return arc;
   });
 
-  const focus = values.find((s) => s.key === hover) || values[0];
+  const focus = values.find((s) => s.key === hover) || center || values[0];
 
   const body = (
       <div className="pd-donut-body">
@@ -99,6 +103,13 @@ export default function ProgressPieChart({ title, subtitle, stage, format = fmtP
               <span className="pd-legend-value">{format(s.value)}</span>
             </li>
           ))}
+          {totalRow && center && (
+            <li className="pd-legend-total">
+              <span className="pd-swatch" style={{ background: "transparent", border: "1px solid #cbd5e1" }} />
+              <span className="pd-legend-label">{center.label}</span>
+              <span className="pd-legend-value">{format(center.value)}</span>
+            </li>
+          )}
           {overBy > 0 && (
             <li className="pd-legend-warn" title="Submissions in this stage add up to more than 100%">
               <i className="bi bi-exclamation-triangle-fill" /> Over-scheduled by {format(overBy)}

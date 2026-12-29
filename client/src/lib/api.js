@@ -57,6 +57,7 @@ export const api = {
   get: (path, params) => request(path, { method: "GET", params }),
   post: (path, body) => request(path, { method: "POST", body }),
   put: (path, body) => request(path, { method: "PUT", body }),
+  patch: (path, body) => request(path, { method: "PATCH", body }),
   delete: (path, body) => request(path, { method: "DELETE", body }),
   /** Triggers a browser download from a POST/GET endpoint that returns a file. */
   async download(path, { method = "GET", body, params } = {}) {

@@ -1,6 +1,6 @@
 const express = require("express");
 const createSafeRouter = require("../utils/safeRouter");
-const { requireAuth } = require("../middleware/auth");
+const { requireAuth, viewerOf } = require("../middleware/auth");
 const { loadRecords } = require("../services/recordVisibility");
 const statusEngine = require("../services/statusEngine");
 
@@ -16,7 +16,7 @@ const router = createSafeRouter();
  * sees what in the popup).
  */
 router.get("/", requireAuth, async (req, res) => {
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const today = statusEngine.todayUTC();
   const cutoff = new Date(today.getTime() + 3 * 86400000);
 

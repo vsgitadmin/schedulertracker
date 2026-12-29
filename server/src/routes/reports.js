@@ -1,7 +1,7 @@
 const express = require("express");
 const createSafeRouter = require("../utils/safeRouter");
 const ExcelJS = require("exceljs");
-const { requireRole } = require("../middleware/auth");
+const { requireRole, viewerOf } = require("../middleware/auth");
 const { loadRecords } = require("../services/recordVisibility");
 
 const router = createSafeRouter();
@@ -17,7 +17,7 @@ const router = createSafeRouter();
  */
 router.post("/export", requireRole("admin", "management", "team_lead", "qaqc"), async (req, res) => {
   const b = req.body;
-  const { role, username } = req.session;
+  const { username, role } = viewerOf(req);
   const includeLog = b.include_completed_log === true;
   const logOptions = includeLog ? { includeAllCompleted: true, includeArchived: true } : {};
   let records =

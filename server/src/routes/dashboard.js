@@ -1,6 +1,6 @@
 const createSafeRouter = require("../utils/safeRouter");
 const { Project, Record, CompletedLog, Rfi, ChangeOrder } = require("../models");
-const { requireRole } = require("../middleware/auth");
+const { requireRole, viewerOf } = require("../middleware/auth");
 const { getAccessUsers } = require("../services/userHelpers");
 const { belongsTo, loadRecords } = require("../services/recordVisibility");
 const { loadBillingProgress, billingProgressFrom } = require("./projects");
@@ -152,7 +152,8 @@ async function bulkBillingProgress(names) {
 
 /** GET /api/dashboard/projects — the Dashboard page's project picker options. */
 router.get("/projects", requireRole(...DASHBOARD_ROLES), async (req, res) => {
-  const projects = await loadDashboardProjects(req.session.username, req.session.role);
+  const { username, role } = viewerOf(req);
+  const projects = await loadDashboardProjects(username, role);
   res.json({ projects });
 });
 
@@ -178,7 +179,7 @@ router.get("/projects", requireRole(...DASHBOARD_ROLES), async (req, res) => {
  */
 router.get("/summary", requireRole(...DASHBOARD_ROLES), async (req, res) => {
   const name = String(req.query.project || "").trim();
-  const { username, role } = req.session;
+  const { username, role } = viewerOf(req);
   const allowed = await loadDashboardProjects(username, role);
 
   if (!name) return res.json(await buildAllProjectsSummary(username, role, allowed));

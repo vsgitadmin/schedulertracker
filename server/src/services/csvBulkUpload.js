@@ -10,6 +10,8 @@ const { Record, User, Team, Project, Client, ActivityLog, Notification, Complete
 const { ensureAtLeast } = require("../models/Counter");
 const { normalizePct } = require("../utils/percentage");
 const { recomputeAmounts } = require("./billingAmounts");
+const { syncCompletedLogByIds } = require("./completedLogArchiver");
+const { stageCapError, replaceSubmission, billedStage } = require("./stageCap");
 
 function splitCsvList(s) {
   return String(s || "")
@@ -115,7 +117,7 @@ const HANDLERS = {
     const errors = [];
     const teamNames = new Set();
     for (const row of rows) {
-      const [username, password, role, allowedTeams, crossTeam, linkedTls, defaultTl, birthday] = row;
+      const [username, password, role, allowedTeams, crossTeam, linkedTls, defaultTl, birthday, clientName] = row;
       if (!username || !password) {
         skipped++;
         continue;
@@ -134,6 +136,7 @@ const HANDLERS = {
             linkedTls: splitCsvList(linkedTls),
             defaultTl: (defaultTl || "").trim(),
             birthday: (birthday || "").trim(),
+            clientName: (role || "").trim() === "client" ? (clientName || "").trim() : "",
           },
           { upsert: true }
         );
@@ -178,6 +181,14 @@ const HANDLERS = {
       (await Record.find({ $or: [{ billingLocked: true }, { invoiceReleased: "Yes", billingFinanceUnlocked: { $ne: true } }] }).select("legacyId").lean()).map((r) => r.legacyId)
     );
     let lockedKept = 0;
+    // A project's IFA / IFC submissions can't add up to more than 100% (services/stageCap.js).
+    // Each row is checked against the data as it stands then, so earlier rows of this file
+    // count too; a row that would go over is still imported, keeping its current percentage.
+    const ids = rows.map((r) => parseInt(r[0], 10)).filter(Boolean);
+    const current = new Map(
+      (await Record.find({ legacyId: { $in: ids } }).select("legacyId project submissionType steelType percentage").lean()).map((r) => [r.legacyId, r])
+    );
+    let capKept = 0;
     for (const row of rows) {
       const [
         legacyIdRaw, project, submissionName, client, submissionType, team,
@@ -191,6 +202,22 @@ const HANDLERS = {
       }
       maxLegacyId = Math.max(maxLegacyId, legacyId);
       try {
+        let pctUpdate = {};
+        if (lockedIds.has(legacyId)) lockedKept++;
+        else {
+          const pct = toPercentage(percentage);
+          const prev = current.get(legacyId);
+          const ownRow = { submissionType: submissionType || "", steelType: prev?.steelType || "", percentage: pct };
+          const stage = billedStage(ownRow.submissionType, ownRow.steelType);
+          // Only a row that raises its stage's total needs checking.
+          const raises = stage && pct > 0 &&
+            !(prev && prev.project === project && billedStage(prev.submissionType, prev.steelType) === stage && pct <= (prev.percentage || 0));
+          const capError = raises ? await stageCapError(project, replaceSubmission(legacyId, ownRow), ownRow) : null;
+          if (capError) {
+            capKept++;
+            errors.push(`legacyId ${legacyId}: percentage not changed — ${capError}`);
+          } else pctUpdate = { percentage: pct };
+        }
         const result = await Record.updateOne(
           { legacyId },
           {
@@ -210,7 +237,7 @@ const HANDLERS = {
             qaqc: qaqc || "",
             backComment: backComment || "",
             furtherComment: furtherComment || "",
-            ...(lockedIds.has(legacyId) ? (lockedKept++, {}) : { percentage: toPercentage(percentage) }),
+            ...pctUpdate,
             billable: toYesNo(billable),
             invoiceReleased: toYesNo(invoiceReleased),
           },
@@ -224,12 +251,18 @@ const HANDLERS = {
     }
     if (maxLegacyId > 0) await ensureAtLeast("recordId", maxLegacyId);
     await recomputeAmounts().catch((e) => errors.push(`Billing amounts: ${e.message}`));
+    // Carry the uploaded values into any Completed Log entries of these records.
+    await syncCompletedLogByIds(rows.map((r) => parseInt(r[0], 10)));
     return {
       inserted,
       updated,
       skipped,
       errors,
-      note: lockedKept ? `Kept the existing percentage on ${lockedKept} locked submission(s).` : undefined,
+      note:
+        [
+          lockedKept && `Kept the existing percentage on ${lockedKept} locked submission(s).`,
+          capKept && `Kept the existing percentage on ${capKept} submission(s) that would take their project's IFA or IFC total over 100%.`,
+        ].filter(Boolean).join(" ") || undefined,
     };
   },
 
@@ -366,7 +399,7 @@ const COLLECTIONS = [
   { key: "projects", label: "Projects", columns: "name" },
   { key: "clients", label: "Clients", columns: "name" },
   { key: "clients_projects", label: "Clients & Projects (creates/links both)", columns: "client, project" },
-  { key: "users", label: "Users", columns: "username, password, role, allowed_teams, cross_team, linked_tls, default_tl, birthday" },
+  { key: "users", label: "Users", columns: "username, password, role, allowed_teams, cross_team, linked_tls, default_tl, birthday, client (client role only)" },
   { key: "records", label: "Records", columns: "id, project, submission_name, client, submission_type, team, sub_date, due_date, remarks, status, created_at, completed_at, created_by, qaqc, back_comment, further_comment, percentage, billable, invoice_released" },
   { key: "hold_data", label: "Hold Data (merges into Records)", columns: "record_id, hold_text, image_filename, hold_user, hold_ts" },
   { key: "activity_log", label: "Activity Log", columns: "id, ts, username, action, detail" },
@@ -396,7 +429,7 @@ const SAMPLES = {
     ["Morrow Steel", "2546 Johns Hopkins All Children's Hospital"],
     ["Acme Fabrication", "3010 Riverside Tower"],
   ],
-  users: [["jdoe", "changeme", "team_lead", "Team Alpha,Team Bravo", "false", "", "", "1990-05-12"]],
+  users: [["jdoe", "changeme", "team_lead", "Team Alpha,Team Bravo", "false", "", "", "1990-05-12", ""]],
   records: [
     ["1001", "2516 City Of Tampa", "Anchor bolt field work dwgs", "Morrow Steel", "FAB", "Dhanil Kumar", "2026-04-14", "2026-04-14", "", "", "2026-04-01", "", "admin", "No", "No", "No", "35", "Yes", "No"],
   ],

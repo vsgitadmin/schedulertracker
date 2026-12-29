@@ -1,4 +1,5 @@
 "use client";
+import { SkeletonBlock } from "../../components/Skeleton";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import AppLayout from "../../components/AppLayout";
@@ -10,6 +11,8 @@ import StatusBadge from "../../components/StatusBadge";
 import TypePill from "../../components/TypePill";
 import { getChangeOrderStatus } from "../../lib/changeOrderStatus";
 import { api, ApiError } from "../../lib/api";
+import { useAuth } from "../../lib/AuthContext";
+import { isReviewer } from "../../lib/roles";
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
@@ -419,6 +422,7 @@ export default function TargetsPage() {
   // The arrows step from the month the range starts in, even when it isn't a whole month.
   const baseMonth = (range.from || range.to || currentMonth()).slice(0, 7);
 
+  const { user: me } = useAuth();
   const { data: usersData } = useQuery({ queryKey: ["users"], queryFn: () => api.get("/users") });
   const people = (usersData?.users || []).filter((u) => u.role in ROLE_LABELS);
   const roleOf = Object.fromEntries(people.map((u) => [u.username, u.role]));
@@ -438,7 +442,7 @@ export default function TargetsPage() {
         meta="See what a team lead, management or admin user's submissions add up to against their target"
         right={
           <a href="/targets/manage" className="btn btn-light btn-sm">
-            <i className="bi bi-pencil-square me-1" /> Set Targets &amp; Bonus
+            <i className={`bi ${isReviewer(me) ? "bi-eye" : "bi-pencil-square"} me-1`} /> {isReviewer(me) ? "Targets & Bonus" : "Set Targets & Bonus"}
           </a>
         }
       />
@@ -534,7 +538,7 @@ export default function TargetsPage() {
       ) : data ? (
         <Report data={data} />
       ) : (
-        <div className="text-center py-4"><div className="spinner-border text-secondary" role="status" /></div>
+        <SkeletonBlock rows={5} />
       )}
     </AppLayout>
   );

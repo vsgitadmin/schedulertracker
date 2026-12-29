@@ -18,6 +18,8 @@ export const ROLE_BADGE_STYLES = {
   team_lead: { bg: "#198754", fg: "#fff" },
   qaqc: { bg: "#7c3aed", fg: "#fff" },
   user: { bg: "#6c757d", fg: "#fff" },
+  client: { bg: "#4da6ff", fg: "#000" },
+  reviewer: { bg: "#fd7e14", fg: "#000" },
 };
 
 export function statusStyle(tag) {

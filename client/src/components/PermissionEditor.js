@@ -18,11 +18,14 @@ function sameMembers(a, b) {
  * regardless of this list, so they're filtered out of `users` before it
  * gets here (nothing useful for them to add themselves to).
  *
+ * Also used for the Client Activity Emails recipients. A user's optional `note` (e.g. "no
+ * email address") is shown next to them as a warning.
+ *
  * `color` picks a dp-icon / dp-header color variant (same palette as the
  * submission detail page's panels — globals.css) so each section reads as
  * its own distinct card instead of three identical grey ones.
  */
-export default function PermissionEditor({ icon, color = "blue", title, description, emptyNote, users, initial, onSave }) {
+export default function PermissionEditor({ icon, color = "blue", title, description, emptyNote, users, initial, onSave, readOnly = false }) {
   const toast = useToast();
   const [selected, setSelected] = useState(initial || []);
   const [search, setSearch] = useState("");
@@ -35,6 +38,7 @@ export default function PermissionEditor({ icon, color = "blue", title, descript
   const isDirty = !sameMembers(selected, initial || []);
 
   const roleByUsername = Object.fromEntries(users.map((u) => [u.username, u.role]));
+  const noteByUsername = Object.fromEntries(users.map((u) => [u.username, u.note]));
   const availableUsernames = users.map((u) => u.username).filter((u) => !selected.includes(u));
 
   function addUser(u) {
@@ -73,6 +77,7 @@ export default function PermissionEditor({ icon, color = "blue", title, descript
       <div className="detail-panel-body d-flex flex-column flex-grow-1">
         <p className="text-muted small">{description}</p>
 
+        {!readOnly && <>
         <label className="form-label small mb-1">Add a user</label>
         <SearchableDropdown
           value={search}
@@ -86,9 +91,11 @@ export default function PermissionEditor({ icon, color = "blue", title, descript
           renderOption={(u) => (
             <div className="d-flex align-items-center gap-2">
               <i className="bi bi-person-fill" /> {u} <span className="text-muted small">({roleByUsername[u]})</span>
+              {noteByUsername[u] && <span className="text-danger small">{noteByUsername[u]}</span>}
             </div>
           )}
         />
+        </>}
 
         <div className="d-flex flex-wrap gap-2 mt-3 mb-1 flex-grow-1">
           {selected.length > 0 ? (
@@ -96,9 +103,10 @@ export default function PermissionEditor({ icon, color = "blue", title, descript
               <span key={u} className="settings-user-chip">
                 <i className="bi bi-person-fill" />
                 {u} <span className="settings-user-chip-role">({roleByUsername[u] || "removed user"})</span>
-                <button type="button" className="settings-chip-remove" aria-label={`Remove ${u}`} onClick={() => removeUser(u)}>
+                {noteByUsername[u] && <span className="text-warning">{noteByUsername[u]}</span>}
+                {!readOnly && <button type="button" className="settings-chip-remove" aria-label={`Remove ${u}`} onClick={() => removeUser(u)}>
                   <i className="bi bi-x" />
-                </button>
+                </button>}
               </span>
             ))
           ) : (

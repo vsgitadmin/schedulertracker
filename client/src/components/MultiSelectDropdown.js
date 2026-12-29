@@ -19,7 +19,7 @@ function measurePlacement(button) {
 /**
  * Checkbox dropdown for the records filter bar — `value` is an array of the
  * selected option values (empty = "any"). `options` are plain strings or
- * [value, label] pairs. `searchable` adds a type-to-narrow box for long lists
+ * [value, label] pairs; a `{ header: "…" }` entry is a non-selectable group heading. `searchable` adds a type-to-narrow box for long lists
  * (projects/clients). `flip` opens the menu upward when there's more room above
  * than below, counting the page footer as the bottom edge, for pickers low on a page.
  */
@@ -29,8 +29,12 @@ export default function MultiSelectDropdown({ value = [], onChange, options, pla
   const [placement, setPlacement] = useState({ up: false, maxHeight: MENU_HEIGHT });
   const wrapRef = useRef(null);
 
-  const items = (options || []).map((o) => (Array.isArray(o) ? { value: o[0], label: o[1] } : { value: o, label: o }));
-  const shown = query ? items.filter((it) => it.label.toLowerCase().includes(query.toLowerCase())) : items;
+  const entries = (options || []).map((o) =>
+    o && typeof o === "object" && !Array.isArray(o) && o.header ? o : Array.isArray(o) ? { value: o[0], label: o[1] } : { value: o, label: o }
+  );
+  const items = entries.filter((it) => !it.header);
+  // Headings are dropped while searching — only matching options show.
+  const shown = query ? items.filter((it) => it.label.toLowerCase().includes(query.toLowerCase())) : entries;
 
   useEffect(() => {
     function onDocClick(e) {
@@ -82,12 +86,18 @@ export default function MultiSelectDropdown({ value = [], onChange, options, pla
               <i className="bi bi-x-circle" /> Clear selection
             </div>
           )}
-          {shown.map((it) => (
+          {shown.map((it) =>
+            it.header ? (
+              <div key={`h:${it.header}`} className="sd-item text-muted small fw-bold text-uppercase" style={{ cursor: "default", fontSize: "0.65rem", letterSpacing: "0.04em" }}>
+                {it.header}
+              </div>
+            ) : (
             <label key={it.value} className="sd-item d-flex align-items-center gap-2 mb-0">
               <input type="checkbox" className="form-check-input mt-0" checked={value.includes(it.value)} onChange={() => toggle(it.value)} />
               {it.label}
             </label>
-          ))}
+            )
+          )}
           {shown.length === 0 && <div className="sd-item text-muted">No matches</div>}
         </div>
       )}

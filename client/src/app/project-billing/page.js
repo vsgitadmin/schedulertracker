@@ -9,6 +9,8 @@ import TypePill from "../../components/TypePill";
 import { getChangeOrderStatus } from "../../lib/changeOrderStatus";
 import { useToast } from "../../lib/ToastContext";
 import { api, ApiError } from "../../lib/api";
+import { useAuth } from "../../lib/AuthContext";
+import { isReviewer } from "../../lib/roles";
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
@@ -274,7 +276,7 @@ const LISTS = [
  * under it, and the stage's grand total at the bottom. A row's percentage and
  * amount are both editable — typing either recalculates the other.
  */
-function StageTable({ stage, stageAmount, lists, pcts, saved, setPct, amtDrafts, setRowAmount, endAmountEdit, stageByKey, onUpdate, updatingKey, rowLocks, onToggleLock, lockingKey }) {
+function StageTable({ stage, stageAmount, lists, pcts, saved, setPct, amtDrafts, setRowAmount, endAmountEdit, stageByKey, onUpdate, updatingKey, rowLocks, onToggleLock, lockingKey, readOnly }) {
   // Amount ↔ percentage needs a stage with an amount to divide by.
   const canPrice = !!stage.key && Number(stageAmount) > 0;
   const amountLockedTip = stage.key ? `Set the ${stage.label} amount first` : "Type is in neither IFA nor IFC";
@@ -318,7 +320,7 @@ function StageTable({ stage, stageAmount, lists, pcts, saved, setPct, amtDrafts,
               min={0}
               max={100}
               step="any"
-              disabled={locked}
+              disabled={locked || readOnly}
               className={`form-control text-end${pctValid ? "" : " is-invalid"}`}
               value={pctInputValue(value)}
               onChange={(ev) => setPct(key, ev.target.value)}
@@ -334,7 +336,7 @@ function StageTable({ stage, stageAmount, lists, pcts, saved, setPct, amtDrafts,
               type="number"
               min={0}
               step="0.01"
-              disabled={!canPrice || locked}
+              disabled={!canPrice || locked || readOnly}
               className={`form-control text-end${draftError ? " is-invalid" : ""}`}
               value={draft ?? amountInputValue(stageAmount, value)}
               onChange={(ev) => setRowAmount(key, ev.target.value, stageAmount)}
@@ -344,12 +346,12 @@ function StageTable({ stage, stageAmount, lists, pcts, saved, setPct, amtDrafts,
           </div>
         </td>
         <td className="text-end text-nowrap">
-          {!changed && (
+          {!changed && (locked || !readOnly) && (
             <button
               type="button"
               className={`billing-lock-btn${locked ? " locked" : ""}`}
               onClick={() => onToggleLock(key)}
-              disabled={lockingKey === key}
+              disabled={lockingKey === key || readOnly}
               title={financeLocked ? lockedTip : locked ? `${lockedTip.replace(" — unlock to change it", "")} — click to unlock` : "Lock this submission's percentage and amount everywhere"}
             >
               {lockingKey === key ? <span className="spinner-border spinner-border-sm" /> : <i className={`bi ${locked ? "bi-lock-fill" : "bi-unlock"}`} />}
@@ -469,7 +471,7 @@ function ChangeOrderTable({ rows, submissions }) {
         <span className="badge rounded-pill text-bg-light border">{rows.length}</span>
       </div>
       <div className="table-wrap theme-emerald">
-        <table className="table table-sm table-hover align-middle mb-0 billing-table">
+        <table className="table table-sm table-hover align-middle mb-0 billing-table billing-co-table">
           <colgroup>
             <col style={{ width: 70 }} />
             <col style={{ width: 100 }} />
@@ -636,7 +638,7 @@ function ProjectBox({ project, onChange, options, hint }) {
 }
 
 /** Editable dollar amount — the green twin of the project box; `variant` tints it (IFA / IFC). */
-function AmountBox({ label, sub, variant, value, savedValue, onChange, hint }) {
+function AmountBox({ label, sub, variant, value, savedValue, onChange, hint, readOnly }) {
   const edited = Number(value) !== Number(savedValue) || value.trim() === "";
   const valid = isValidAmount(value);
   return (
@@ -654,6 +656,7 @@ function AmountBox({ label, sub, variant, value, savedValue, onChange, hint }) {
           step="0.01"
           className={`form-control${valid ? "" : " is-invalid"}`}
           value={value}
+          disabled={readOnly}
           onChange={(e) => onChange(e.target.value)}
         />
       </div>
@@ -669,7 +672,7 @@ function AmountBox({ label, sub, variant, value, savedValue, onChange, hint }) {
  * saves update `saved` locally instead of refetching, so saving one row
  * never wipes out edits still pending on the others.
  */
-function BillingForm({ data, project, client, projectOptions, onProjectChange }) {
+function BillingForm({ data, project, client, projectOptions, onProjectChange, readOnly }) {
   const toast = useToast();
   // Per-submission locks (row key → { locked, by, at }) — saved straight away, not part of Save all.
   const [rowLocks, setRowLocks] = useState(() => {
@@ -817,6 +820,7 @@ function BillingForm({ data, project, client, projectOptions, onProjectChange })
               value={amounts.total}
               savedValue={saved.amounts.total}
               onChange={(v) => setAmount("total", v)}
+              readOnly={readOnly}
               hint={`${usd.format(total)} total project value`}
             />
           </div>
@@ -829,12 +833,13 @@ function BillingForm({ data, project, client, projectOptions, onProjectChange })
                 value={amounts[s.key]}
                 savedValue={saved.amounts[s.key]}
                 onChange={(v) => setAmount(s.key, v)}
+                readOnly={readOnly}
                 hint={`${shareOf(amounts[s.key])}% of total · ${s.typeLabel}`}
               />
             </div>
           ))}
           <div className="col-12 col-xl-auto d-flex flex-column align-items-xl-end gap-1">
-            <div className="d-flex align-items-center gap-2">
+            {!readOnly && <div className="d-flex align-items-center gap-2">
               <button
                 className="btn btn-outline-secondary"
                 disabled={!changeCount || saveAll.isPending}
@@ -846,7 +851,7 @@ function BillingForm({ data, project, client, projectOptions, onProjectChange })
                 {saveAll.isPending ? <span className="spinner-border spinner-border-sm me-1" /> : <i className="bi bi-save me-1" />}
                 Save all
               </button>
-            </div>
+            </div>}
             {changeCount > 0 && <span className="small text-muted">{changeCount} unsaved change{changeCount > 1 ? "s" : ""}</span>}
             {unbalanced && (
               <div
@@ -880,6 +885,7 @@ function BillingForm({ data, project, client, projectOptions, onProjectChange })
           updatingKey={updatingKey}
           rowLocks={rowLocks}
           onToggleLock={handleToggleLock}
+          readOnly={readOnly}
           lockingKey={toggleLock.isPending ? toggleLock.variables?.key : null}
         />
       ))}
@@ -890,6 +896,8 @@ function BillingForm({ data, project, client, projectOptions, onProjectChange })
 }
 
 export default function ProjectBillingPage() {
+  const { user } = useAuth();
+  const readOnly = isReviewer(user);
   const [project, setProjectState] = useState("");
 
   // The picked project lives in the URL (?project=…) so a refresh reopens it.
@@ -922,7 +930,7 @@ export default function ProjectBillingPage() {
 
   return (
     <AppLayout allow={["admin"]}>
-      <PageHero theme="emerald" icon="bi-currency-dollar" title="Percentage & Amount" meta="Set a project's amount and each submission's share of it" />
+      <PageHero theme="emerald" icon="bi-currency-dollar" title="Percentage & Amount" meta={readOnly ? "A project's amount and each submission's share of it" : "Set a project's amount and each submission's share of it"} />
 
       {project && data ? (
         <BillingForm
@@ -932,6 +940,7 @@ export default function ProjectBillingPage() {
           client={client}
           projectOptions={projectOptions}
           onProjectChange={setProject}
+          readOnly={readOnly}
         />
       ) : (
         <div className="filter-bar">
@@ -945,7 +954,7 @@ export default function ProjectBillingPage() {
                   project && isFetching ? (
                     <><span className="spinner-border spinner-border-sm me-1" style={{ width: 10, height: 10 }} />Loading…</>
                   ) : (
-                    "Pick a project to set its amount and each submission's percentage."
+                    readOnly ? "Pick a project to see its amount and each submission's percentage." : "Pick a project to set its amount and each submission's percentage."
                   )
                 }
               />

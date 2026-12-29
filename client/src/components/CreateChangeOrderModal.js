@@ -48,7 +48,12 @@ const EMPTY_FORM = { co_number: "", team: "", date: todayISO(), change_type: "",
  *
  * When creating, Mark Up (given `onCreateAndMarkup`) first creates the CO from
  * the form — like Download Application does — then the parent switches this
- * modal to editing the new CO and opens its workspace. */
+ * modal to editing the new CO and opens its workspace.
+ *
+ * `readOnly` (client login): the same view, every field locked and nothing saved from it;
+ * `readOnlyExtra` goes below the details in either mode (the client's Approve / Reject / Revise
+ * panel for a client; their earlier answers for staff),
+ * and the footer offers `onOpenPdf` (the CO application PDF) instead of saving. */
 export default function CreateChangeOrderModal({
   open,
   onClose,
@@ -65,6 +70,9 @@ export default function CreateChangeOrderModal({
   markupDocCount = 0,
   livePoints,
   onCreateAndMarkup,
+  readOnly = false,
+  readOnlyExtra = null,
+  onOpenPdf,
 }) {
   const qc = useQueryClient();
   const [form, setForm] = useState(EMPTY_FORM);
@@ -260,6 +268,9 @@ export default function CreateChangeOrderModal({
     setForm((f) => ({ ...f, change_items: f.change_items.filter((_, i) => i !== idx) }));
   }
 
+  // Read-only (client) view: nothing to submit, and the client's own answer has its own <form> inside.
+  const FormOrDiv = readOnly ? "div" : "form";
+
   return (
     <div className="st-modal-backdrop co-modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !appBusy && onClose()}>
       <div className="st-modal co-modal" style={{ maxWidth: 1280 }}>
@@ -268,24 +279,31 @@ export default function CreateChangeOrderModal({
             <i className="bi bi-currency-dollar" />
           </div>
           <div>
-            <div className="co-modal-title">{isEdit ? "Edit Change Order" : "Create Change Order"}</div>
+            <div className="co-modal-title">{readOnly ? `Change Order CO${initial?.co_number || ""}` : isEdit ? "Edit Change Order" : "Create Change Order"}</div>
             <div className="co-modal-subtitle">
-              {isEdit ? `Update CO${initial.co_number}` : "Add a new CO to this project"}
-              {needsApproval && " — it will be sent to management for approval"}
+              {readOnly
+                ? onOpenPdf
+                  ? "Review the details, then approve, reject or ask for a revision below"
+                  : "View only — you can't edit this change order"
+                : isEdit ? `Update CO${initial.co_number}` : "Add a new CO to this project"}
+              {needsApproval && !readOnly && " — it will be sent to management for approval"}
             </div>
           </div>
           {/* Outside the <form>, so it's tied to it by id. */}
-          <button type="submit" form="co-modal-form" className="btn btn-success btn-sm ms-auto" disabled={submitting || appBusy || itemsOverTotal}>
-            {submitLabel}
-          </button>
-          <button type="button" className="co-modal-close ms-0" onClick={onClose} aria-label="Close" disabled={appBusy}>
+          {!readOnly && (
+            <button type="submit" form="co-modal-form" className="btn btn-success btn-sm ms-auto" disabled={submitting || appBusy || itemsOverTotal}>
+              {submitLabel}
+            </button>
+          )}
+          <button type="button" className={`co-modal-close${readOnly ? "" : " ms-0"}`} onClick={onClose} aria-label="Close" disabled={appBusy}>
             <i className="bi bi-x-lg" />
           </button>
         </div>
-        <form id="co-modal-form" onSubmit={handleSubmit} ref={formRef}>
+        <FormOrDiv {...(readOnly ? {} : { id: "co-modal-form", onSubmit: handleSubmit, ref: formRef })}>
           <div className="st-modal-body">
+            <fieldset disabled={readOnly} className={readOnly ? "co-readonly" : undefined}>
             <div className="row g-3">
-              <div className="col-4">
+              <div className="col-6 col-md-4">
                 <label className="form-label small fw-bold">
                   CO # <span className="text-danger">*</span>
                 </label>
@@ -297,7 +315,7 @@ export default function CreateChangeOrderModal({
                   onChange={(e) => setForm((f) => ({ ...f, co_number: e.target.value }))}
                 />
               </div>
-              <div className="col-4">
+              <div className="col-6 col-md-4">
                 <label className="form-label small fw-bold">
                   Date <span className="text-danger">*</span>
                 </label>
@@ -309,7 +327,7 @@ export default function CreateChangeOrderModal({
                   onChange={(e) => setForm((f) => ({ ...f, date: e.target.value }))}
                 />
               </div>
-              <div className="col-4">
+              <div className="col-12 col-md-4">
                 <label className="form-label small fw-bold">
                   Change <span className="text-danger">*</span>
                 </label>
@@ -362,9 +380,10 @@ export default function CreateChangeOrderModal({
                     ))}
                   </div>
                 )}
-                <button type="button" className="co-item-add" onClick={addPoint}>
+                {!readOnly && <button type="button" className="co-item-add" onClick={addPoint}>
                   <i className="bi bi-plus-lg" /> Click + to Add
-                </button>
+                </button>}
+                {readOnly && !points.length && <div className="small text-muted">None</div>}
               </div>
               <div className="col-12">
                 <label className="form-label small fw-bold co-linked-label">
@@ -373,7 +392,7 @@ export default function CreateChangeOrderModal({
                     <span className="co-linked-count">{linkedSubmissions.length} linked</span>
                   )}
                 </label>
-                <div className="sd-wrap co-link-search" ref={linkWrapRef}>
+                {readOnly ? (!linkedSubmissions.length && <div className="small text-muted">None</div>) : <div className="sd-wrap co-link-search" ref={linkWrapRef}>
                   <i className="bi bi-search co-link-search-icon" />
                   <input
                     type="text"
@@ -409,7 +428,7 @@ export default function CreateChangeOrderModal({
                       ))}
                     </div>
                   )}
-                </div>
+                </div>}
 
                 {linkedSubmissions.length > 0 && (
                   <div className="co-linked-submissions">
@@ -423,19 +442,21 @@ export default function CreateChangeOrderModal({
                         </span>
                         <div className="co-linked-row-meta">
                           {s.status ? <StatusBadge status={s.status} tag={s.tag} /> : null}
-                          <span className="submission-row-pct">{s.percentage ?? 0}%</span>
+                          {s.percentage != null && <span className="submission-row-pct">{s.percentage}%</span>}
                           <span className="submission-row-date">
                             <i className="bi bi-calendar-event" /> {fmtDateLong(s.due_date_raw) || "No due date"}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          className="co-link-remove"
-                          onClick={() => removeLink(s.id)}
-                          aria-label={`Unlink submission #${s.id}`}
-                        >
-                          <i className="bi bi-x-lg" />
-                        </button>
+                        {!readOnly && (
+                          <button
+                            type="button"
+                            className="co-link-remove"
+                            onClick={() => removeLink(s.id)}
+                            aria-label={`Unlink submission #${s.id}`}
+                          >
+                            <i className="bi bi-x-lg" />
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -476,9 +497,12 @@ export default function CreateChangeOrderModal({
                     ))}
                   </div>
                 )}
-                <button type="button" className="co-item-add" onClick={addItem}>
-                  <i className="bi bi-plus-lg" /> Click + to Add
-                </button>
+                {!readOnly && (
+                  <button type="button" className="co-item-add" onClick={addItem}>
+                    <i className="bi bi-plus-lg" /> Click + to Add
+                  </button>
+                )}
+                {readOnly && !changeItems.length && <div className="small text-muted">None</div>}
               </div>
               <div className="col-6">
                 <label className="form-label small fw-bold">Approved by Client</label>
@@ -514,10 +538,10 @@ export default function CreateChangeOrderModal({
                   onChange={(e) => setForm((f) => ({ ...f, client_approved_date: e.target.value }))}
                 />
               </div>
-              {/* Equal-width columns, so the line still fills when the PE fee is hidden. */}
+              {/* Equal-width columns (two per line on phones), so the line still fills when the PE fee is hidden. */}
               <div className="col-12">
                 <div className="row g-3">
-                  <div className="col">
+                  <div className="col-6 col-md flex-grow-1">
                     <label className="form-label small fw-bold">Hours</label>
                     <input
                       type="number"
@@ -529,7 +553,7 @@ export default function CreateChangeOrderModal({
                       onChange={(e) => setForm((f) => ({ ...f, hours: e.target.value }))}
                     />
                   </div>
-                  <div className="col">
+                  <div className="col-6 col-md flex-grow-1">
                     <label className="form-label small fw-bold">Currency</label>
                     <select
                       className="form-select"
@@ -539,7 +563,7 @@ export default function CreateChangeOrderModal({
                       {CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
                     </select>
                   </div>
-                  <div className="col">
+                  <div className="col-6 col-md flex-grow-1">
                     <label className="form-label small fw-bold">Amount (per hour)</label>
                     <input
                       type="number"
@@ -553,9 +577,9 @@ export default function CreateChangeOrderModal({
                   </div>
                   {/* Admin-only on the server too (routes/changeOrders.js); others just see the saved value. */}
                   {(canEditPeFee || peFee > 0) && (
-                    <div className="col">
+                    <div className="col-6 col-md flex-grow-1">
                       <label className="form-label small fw-bold">
-                        PE S&amp;S Calc Fee {!canEditPeFee && <span className="co-optional-label">admin/management only</span>}
+                        PE S&amp;S Calc Fee {!canEditPeFee && !readOnly && <span className="co-optional-label">admin/management only</span>}
                       </label>
                       <div className="input-group">
                         <span className="input-group-text">{form.currency}</span>
@@ -572,7 +596,7 @@ export default function CreateChangeOrderModal({
                       </div>
                     </div>
                   )}
-                  <div className="col">
+                  <div className="col-6 col-md flex-grow-1">
                     <label className="form-label small fw-bold d-block">Total</label>
                     <input
                       type="text"
@@ -605,41 +629,56 @@ export default function CreateChangeOrderModal({
                 creating={!isEdit}
               />
             </div>
+            </fieldset>
+            {readOnlyExtra}
           </div>
+          {readOnly ? (
+            <div className="st-modal-footer">
+              {onOpenPdf && (
+                <button type="button" className="btn btn-outline-primary me-auto" onClick={() => onOpenPdf(initial)}>
+                  <i className="bi bi-file-earmark-pdf" /> Open Change Order (PDF)
+                </button>
+              )}
+              <button type="button" className="btn btn-secondary" onClick={onClose}>
+                Close
+              </button>
+            </div>
+          ) : (
           <div className="st-modal-footer">
-            <button
-              type="button"
-              className={`btn btn-outline-primary${(isEdit ? onMarkup : onCreateAndMarkup) ? "" : " me-auto"}`}
-              onClick={handleDownloadApplication}
-              disabled={!String(form.co_number).trim() || submitting || appBusy || itemsOverTotal}
-              title={String(form.co_number).trim() ? "Save the application details and download the Change Order PDF" : "Enter a CO # first"}
-            >
-              <i className="bi bi-file-earmark-pdf" /> {appBusy ? "Saving…" : "Download Application"}
-            </button>
-            {(isEdit ? onMarkup : onCreateAndMarkup) && (
               <button
                 type="button"
-                className="btn btn-outline-danger rfi-markup-btn me-auto"
-                onClick={isEdit ? openMarkup : createAndMarkup}
-                disabled={appBusy || markupBusy || (!isEdit && (submitting || itemsOverTotal))}
-                title={
-                  isEdit
-                    ? "Connect this change order's points to the drawings"
-                    : "Create this change order, then connect its points to the drawings"
-                }
+                className={`btn btn-outline-primary${(isEdit ? onMarkup : onCreateAndMarkup) ? "" : " me-auto"}`}
+                onClick={handleDownloadApplication}
+                disabled={!String(form.co_number).trim() || submitting || appBusy || itemsOverTotal}
+                title={String(form.co_number).trim() ? "Save the application details and download the Change Order PDF" : "Enter a CO # first"}
               >
-                {markupBusy ? <span className="spinner-border spinner-border-sm" /> : <i className="bi bi-pencil-square" />} Mark Up
-                {markupDocCount > 0 && <span className="rfi-markup-btn-count">{markupDocCount}</span>}
+                <i className="bi bi-file-earmark-pdf" /> {appBusy ? "Saving…" : "Download Application"}
               </button>
-            )}
-            <button type="button" className="btn btn-secondary" onClick={onClose} disabled={appBusy}>
-              Cancel
-            </button>
-            <button type="submit" className="btn btn-success" disabled={submitting || appBusy || itemsOverTotal}>
-              {submitLabel}
-            </button>
-          </div>
-        </form>
+              {(isEdit ? onMarkup : onCreateAndMarkup) && (
+                <button
+                  type="button"
+                  className="btn btn-outline-danger rfi-markup-btn me-auto"
+                  onClick={isEdit ? openMarkup : createAndMarkup}
+                  disabled={appBusy || markupBusy || (!isEdit && (submitting || itemsOverTotal))}
+                  title={
+                    isEdit
+                      ? "Connect this change order's points to the drawings"
+                      : "Create this change order, then connect its points to the drawings"
+                  }
+                >
+                  {markupBusy ? <span className="spinner-border spinner-border-sm" /> : <i className="bi bi-pencil-square" />} Mark Up
+                  {markupDocCount > 0 && <span className="rfi-markup-btn-count">{markupDocCount}</span>}
+                </button>
+              )}
+              <button type="button" className="btn btn-secondary" onClick={onClose} disabled={appBusy}>
+                Cancel
+              </button>
+              <button type="submit" className="btn btn-success" disabled={submitting || appBusy || itemsOverTotal}>
+                {submitLabel}
+              </button>
+            </div>
+          )}
+        </FormOrDiv>
       </div>
     </div>
   );

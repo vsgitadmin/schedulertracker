@@ -4,7 +4,7 @@ import { ToastProvider } from "../lib/ToastContext";
 import "./globals.css";
 
 export const metadata = {
-  title: "Schedule Tracker",
+  title: "Project One",
   description: "Engineering submission schedule tracker",
 };
 
@@ -20,6 +20,8 @@ export default function RootLayout({ children }) {
           href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css"
           rel="stylesheet"
         />
+        {/* Montserrat — the login page font. */}
+        <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet" />
       </head>
       <body>
         <QueryProvider>

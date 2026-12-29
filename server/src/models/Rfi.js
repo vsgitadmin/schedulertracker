@@ -13,8 +13,37 @@ const rfiQuestionSchema = new mongoose.Schema(
     // unanswered (routes/rfis.js). Cleared when it's marked unanswered. Blank on older answers.
     answeredBy: { type: String, default: "" },
     answeredByAdmin: { type: Boolean, default: false },
+    // When the client answered it from the client portal (routes/clientPortal.js); null for an
+    // answer Vectorshades recorded. Cleared once staff change the answer or unmark it.
+    clientAnsweredAt: { type: Date, default: null },
+    // The client's answer saved as a draft in the Mark Up workspace (routes/clientPortal.js) — private
+    // to the client until they press "Mark complete & proceed", which moves it into `answer`.
+    clientDraft: { type: String, default: "" },
+    clientDraftAt: { type: Date, default: null },
+    clientDraftBy: { type: String, default: "" },
   },
   { _id: true }
+);
+
+// The email asking the client to answer an RFI (routes/rfis.js "Email to client"): staff request it,
+// an admin edits / approves it, and only then is it sent. Holds the latest one only; earlier
+// ones are in the activity log.
+const clientEmailSchema = new mongoose.Schema(
+  {
+    status: { type: String, enum: ["Pending", "Sending", "Sent", "Rejected"] },
+    // Goes up with every change, so a request or approval made from an out-of-date screen is refused.
+    rev: { type: Number, default: 0 },
+    to: { type: [String], default: [] },
+    name: { type: String, default: "" }, // what subject / body call the RFI — see services/rfiEmail.js refreshSavedEmail
+    subject: { type: String, default: "" },
+    body: { type: String, default: "" },
+    requestedBy: { type: String, default: "" },
+    requestedAt: { type: Date, default: null },
+    reviewedBy: { type: String, default: "" }, // the admin who sent or rejected it
+    reviewedAt: { type: Date, default: null },
+    rejectReason: { type: String, default: "" },
+  },
+  { _id: false }
 );
 
 /**
@@ -27,7 +56,7 @@ const rfiSchema = new mongoose.Schema({
   // Internal = a question for the admins (answered and closed by an admin, kept off
   // the customer weekly report); External = sent to the client side. Existing RFIs are External.
   scope: { type: String, enum: ["Internal", "External"], default: "External" },
-  type: { type: String, default: "RFI" }, // RFI | Clarification | BFA Clarification | Field Verification | GC to Verify | Technical Query | Connection Design Query | Other
+  type: { type: String, default: "RFI" }, // RFI | Clarification | BFA Clarification | Technical Query | Connection Design Query | Other (older ones may also be Field Verification | GC to Verify)
   // Who an external RFI is addressed to: Fabricator | EOR / Architect | GC | Other Trades (Deck / Joist / Others).
   // Blank for the internal "Connection Design Query" type (always to the connection engineer).
   addressedTo: { type: String, default: "" },
@@ -47,6 +76,11 @@ const rfiSchema = new mongoose.Schema({
   approvalStatus: { type: String, enum: ["Pending", "Approved"] },
   approvedBy: { type: String, default: "" },
   approvedAt: { type: Date, default: null },
+  // Internal → External hand-off: approving an Internal RFI closes it and creates an
+  // External RFI from it (routes/rfis.js createExternalFromInternal). Each side points at the other.
+  externalRfiId: { type: mongoose.Schema.Types.ObjectId, default: null }, // on the Internal RFI
+  sourceInternalRfiId: { type: mongoose.Schema.Types.ObjectId, default: null }, // on the auto-created External RFI
+  clientEmail: { type: clientEmailSchema, default: undefined },
   createdBy: { type: String, default: "" },
   createdAt: { type: Date, default: Date.now },
   updatedBy: { type: String, default: "" },

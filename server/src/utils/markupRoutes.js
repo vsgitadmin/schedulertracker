@@ -44,7 +44,7 @@ function toMarkupDocRow(doc) {
     uploaded_at: doc.uploadedAt ? new Date(doc.uploadedAt).toISOString() : "",
     marks: (doc.marks || []).map((m) => ({
       id: m.id,
-      question_id: m.questionId,
+      question_id: m.questionId || "",
       page: m.page,
       x: m.x,
       y: m.y,
@@ -56,28 +56,65 @@ function toMarkupDocRow(doc) {
       line_end_y: m.lineEndY ?? null,
       line_bend_x: m.lineBendX ?? null,
       line_bend_y: m.lineBendY ?? null,
+      lines: (m.lines || []).map((l) => ({ x: l.x, y: l.y, bend_x: l.bendX ?? null, bend_y: l.bendY ?? null })),
       label_w: m.labelW ?? null,
       label_h: m.labelH ?? null,
       style: m.style || null,
+      by_client: !!m.byClient,
     })),
     images: (doc.images || []).map((im) => ({
       id: im.id,
-      filename: im.filename,
+      kind: im.kind === "text" ? "text" : "image",
+      filename: im.filename || "",
+      text: im.text || "",
+      font_size: im.fontSize ?? null,
+      added_by: im.addedBy || "",
+      added_at: im.addedAt ? new Date(im.addedAt).toISOString() : "",
       page: im.page,
       x: im.x,
       y: im.y,
       w: im.w,
       h: im.h,
       locked: !!im.locked,
+      by_client: !!im.byClient,
+      question_id: im.questionId || "",
+      link_start_x: im.linkStartX ?? null,
+      link_start_y: im.linkStartY ?? null,
+      link_end_x: im.linkEndX ?? null,
+      link_end_y: im.linkEndY ?? null,
+      link_bend_x: im.linkBendX ?? null,
+      link_bend_y: im.linkBendY ?? null,
     })),
     stamps: (doc.stamps || []).map((s) => ({ page: s.page, x: s.x, y: s.y })),
+    stamp_settings: {
+      project: doc.stampSettings?.project || "",
+      label: doc.stampSettings?.label || "",
+      date: doc.stampSettings?.date || "",
+      page_start: doc.stampSettings?.pageStart ?? null,
+      page_total: doc.stampSettings?.pageTotal ?? null,
+    },
   };
+}
+
+/** Validates the page stamp's text settings ({ project, label, date, page_start, page_total }). Returns { settings } or { error }. */
+function parseStampSettings(raw) {
+  const text = (v) => String(v ?? "").trim().slice(0, 120);
+  const pageNum = (v) => {
+    if (v === null || v === undefined || String(v).trim() === "") return null;
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 1 && n <= 9999 ? n : NaN;
+  };
+  const pageStart = pageNum(raw?.page_start);
+  const pageTotal = pageNum(raw?.page_total);
+  if (Number.isNaN(pageStart) || Number.isNaN(pageTotal)) return { error: "Page numbers must be whole numbers from 1 to 9999." };
+  if (pageStart && pageTotal && pageTotal < pageStart) return { error: "The total can't be less than the starting page number." };
+  return { settings: { project: text(raw?.project), label: text(raw?.label), date: text(raw?.date), pageStart, pageTotal } };
 }
 
 const clamp01 = (v) => Math.min(1, Math.max(0, Number(v) || 0));
 
 // Whitelist for a mark's style (client: RfiMarkStylePanel's DEFAULT_MARK_STYLE).
-const MARK_STYLE_COLORS = ["borderColor", "fillColor", "textColor", "labelBg", "lineColor"];
+const MARK_STYLE_COLORS = ["borderColor", "fillColor", "textColor", "labelBg", "labelBorder", "lineColor"];
 const MARK_STYLE_NUMBERS = {
   borderWidth: [0.5, 10],
   cloudSize: [3, 25],
@@ -87,7 +124,11 @@ const MARK_STYLE_NUMBERS = {
   labelWidth: [8, 60],
 };
 const MARK_STYLE_ENUMS = {
-  borderStyle: ["cloud", "cloud-ellipse", "rect", "dashed", "ellipse", "ellipse-dashed"],
+  borderStyle: [
+    "cloud", "cloud-ellipse", "rect", "dashed", "ellipse", "ellipse-dashed",
+    // Steel profiles (client: lib/profileShapes.js)
+    "profile-w", "profile-c", "profile-l", "profile-hss", "profile-pipe",
+  ],
   cloudArc: ["out", "in"],
   labelAlign: ["left", "center", "right"],
   lineStyle: ["solid", "dashed", "dotted", "none"],
@@ -121,15 +162,15 @@ function optionalSize(prefix, w, h) {
   return has(w) && has(h) ? { [`${prefix}W`]: clamp01(w), [`${prefix}H`]: clamp01(h) } : {};
 }
 
-/** Validates the client's marks list — every coordinate is a 0–1 page fraction. */
+/** Validates the client's marks list — every coordinate is a 0–1 page fraction. A mark without a question_id is a plain box. */
 function parseMarks(raw) {
   if (!Array.isArray(raw)) return [];
   return raw
-    .filter((m) => m && m.id && m.question_id && Number.isInteger(Number(m.page)) && Number(m.page) >= 1)
+    .filter((m) => m && m.id && Number.isInteger(Number(m.page)) && Number(m.page) >= 1)
     .slice(0, 2000)
     .map((m) => ({
       id: String(m.id).slice(0, 64),
-      questionId: String(m.question_id).slice(0, 64),
+      questionId: String(m.question_id || "").slice(0, 64),
       page: Number(m.page),
       x: clamp01(m.x),
       y: clamp01(m.y),
@@ -139,36 +180,73 @@ function parseMarks(raw) {
       labelY: clamp01(m.label_y),
       ...optionalPoint("lineEnd", m.line_end_x, m.line_end_y),
       ...optionalPoint("lineBend", m.line_bend_x, m.line_bend_y),
+      lines: (Array.isArray(m.lines) ? m.lines : [])
+        .filter((l) => l && Number.isFinite(Number(l.x)) && Number.isFinite(Number(l.y)))
+        .slice(0, 50)
+        .map((l) => ({ x: clamp01(l.x), y: clamp01(l.y), ...optionalPoint("bend", l.bend_x, l.bend_y) })),
       ...optionalSize("label", m.label_w, m.label_h),
       style: parseMarkStyle(m.style),
     }));
 }
 
+const MAX_NOTE_TEXT = 2000;
+const DEFAULT_NOTE_FONT = 14; // keep in step with the client's NOTE_DEFAULT_FONT (RfiMarkupWorkspace.js)
+
 /**
- * Validates the client's placed-images list. Only files uploaded for this
- * parent (named `${parentId}_img…` by POST …/images) are accepted, so a client
- * can't point a placement at another RFI's / CO's file.
+ * Validates the client's placed-items list: images and (kind "text") text notes. Only image
+ * files uploaded for this parent (named `${parentId}_img…` by POST …/images) are accepted, so
+ * a client can't point a placement at another RFI's / CO's file. Who added each item isn't
+ * read from the request — see withAuthorship.
  */
 function parseImages(raw, parentId) {
   if (!Array.isArray(raw)) return [];
   const prefix = `${parentId}_img`;
+  const isText = (im) => im.kind === "text";
   return raw
     .filter(
       (im) =>
-        im && im.id && typeof im.filename === "string" && sanitizeFilename(im.filename) === im.filename &&
-        im.filename.startsWith(prefix) && Number.isInteger(Number(im.page)) && Number(im.page) >= 1
+        im && im.id && Number.isInteger(Number(im.page)) && Number(im.page) >= 1 &&
+        (isText(im)
+          ? typeof im.text === "string"
+          : typeof im.filename === "string" && sanitizeFilename(im.filename) === im.filename && im.filename.startsWith(prefix))
     )
     .slice(0, 500)
     .map((im) => ({
       id: String(im.id).slice(0, 64),
-      filename: im.filename,
+      ...(isText(im)
+        ? {
+            kind: "text",
+            filename: "",
+            text: im.text.slice(0, MAX_NOTE_TEXT),
+            fontSize: Math.min(60, Math.max(6, Number(im.font_size) || DEFAULT_NOTE_FONT)),
+          }
+        : { kind: "image", filename: im.filename }),
       page: Number(im.page),
       x: clamp01(im.x),
       y: clamp01(im.y),
       w: Math.max(0.005, clamp01(im.w)),
       h: Math.max(0.005, clamp01(im.h)),
       locked: !!im.locked,
+      byClient: !!im.by_client,
+      questionId: String(im.question_id || "").slice(0, 64),
+      ...optionalPoint("linkStart", im.link_start_x, im.link_start_y),
+      ...optionalPoint("linkEnd", im.link_end_x, im.link_end_y),
+      ...optionalPoint("linkBend", im.link_bend_x, im.link_bend_y),
     }));
+}
+
+/**
+ * Stamps parsed items with who placed them and when: an item already saved keeps its own
+ * (matched by id), a new one gets `username` and now. Shown under the client's images and
+ * text notes in the workspace and the exported PDF.
+ */
+function withAuthorship(items, current, username) {
+  const known = new Map((current || []).map((im) => [im.id, im]));
+  const now = new Date();
+  return items.map((im) => {
+    const old = known.get(im.id);
+    return old ? { ...im, addedBy: old.addedBy || "", addedAt: old.addedAt || null } : { ...im, addedBy: username || "", addedAt: now };
+  });
 }
 
 /** Validates the client's page-stamp positions: one per page (the last wins), 0–1 page fractions. */
@@ -209,6 +287,10 @@ function rotateDocContent(doc, pageNo, dir, viewW, viewH) {
     [m.labelX, m.labelY] = rp(m.labelX, m.labelY).map(clamp01);
     if (m.lineEndX != null && m.lineEndY != null) [m.lineEndX, m.lineEndY] = rp(m.lineEndX, m.lineEndY).map(clamp01);
     if (m.lineBendX != null && m.lineBendY != null) [m.lineBendX, m.lineBendY] = rp(m.lineBendX, m.lineBendY).map(clamp01);
+    for (const l of m.lines || []) {
+      [l.x, l.y] = rp(l.x, l.y).map(clamp01);
+      if (l.bendX != null && l.bendY != null) [l.bendX, l.bendY] = rp(l.bendX, l.bendY).map(clamp01);
+    }
   }
   for (const im of doc.images || []) {
     if (im.page !== pageNo) continue;
@@ -475,19 +557,45 @@ function mountMarkupRoutes(router, { Model, name, logPrefix, logLabel, editRoles
     if (!mongoose.isValidObjectId(req.params.id) || !mongoose.isValidObjectId(req.params.docId)) {
       return res.status(404).json({ ok: false, error: "Markup not found." });
     }
-    const set = { "markupDocs.$.marks": parseMarks(req.body.marks) };
-    const images = Array.isArray(req.body.images) ? parseImages(req.body.images, req.params.id) : null;
+    const parent = await Model.findOne({ _id: req.params.id, "markupDocs._id": req.params.docId }).select("markupDocs").lean();
+    if (!parent) return res.status(404).json({ ok: false, error: "Markup not found." });
+    const currentDoc = parent.markupDocs.find((d) => String(d._id) === req.params.docId);
+    const current = currentDoc?.images || [];
+    // Boxes the client drew stay flagged as theirs (the flag is never taken from the request).
+    const clientMarkIds = new Set((currentDoc?.marks || []).filter((m) => m.byClient).map((m) => m.id));
+    const marks = parseMarks(req.body.marks).map((m) => (clientMarkIds.has(m.id) ? { ...m, byClient: true } : m));
+    const set = { "markupDocs.$.marks": marks };
+    const images = Array.isArray(req.body.images) ? withAuthorship(parseImages(req.body.images, req.params.id), current, req.session.username) : null;
     if (images) set["markupDocs.$.images"] = images;
     if (Array.isArray(req.body.stamps)) set["markupDocs.$.stamps"] = parseStamps(req.body.stamps);
     const before = await Model.findOneAndUpdate({ _id: req.params.id, "markupDocs._id": req.params.docId }, { $set: set });
     if (!before) return res.status(404).json({ ok: false, error: "Markup not found." });
     if (images) {
-      const kept = new Set(images.map((im) => im.filename));
+      const kept = new Set(images.map((im) => im.filename).filter(Boolean));
       for (const im of before.markupDocs.id(req.params.docId)?.images || []) {
-        if (!kept.has(im.filename)) deleteRfiMarkupFile(im.filename);
+        if (im.filename && !kept.has(im.filename)) deleteRfiMarkupFile(im.filename);
       }
     }
     res.json({ ok: true });
+  });
+
+  /** PUT …/:id/markups/:docId/stamp-settings — the page stamp's text overrides and page numbering
+   * for one PDF (see parseStampSettings). Returns the updated doc row. */
+  router.put("/:id/markups/:docId/stamp-settings", ...canEdit, async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id) || !mongoose.isValidObjectId(req.params.docId)) {
+      return res.status(404).json({ ok: false, error: "Markup not found." });
+    }
+    const { settings, error } = parseStampSettings(req.body);
+    if (error) return res.status(400).json({ ok: false, error });
+    const parent = await Model.findOneAndUpdate(
+      { _id: req.params.id, "markupDocs._id": req.params.docId },
+      { $set: { "markupDocs.$.stampSettings": settings } },
+      { new: true }
+    );
+    const doc = parent?.markupDocs.id(req.params.docId);
+    if (!doc) return res.status(404).json({ ok: false, error: "Markup not found." });
+    writeLog(`${logPrefix}-MARKUP-STAMP`, `${logLabel(parent)} file='${doc.originalName}'`, req.session.username);
+    res.json({ ok: true, doc: toMarkupDocRow(doc) });
   });
 
   /** DELETE …/:id/markups/:docId — remove an uploaded PDF and all its marks. */
@@ -507,4 +615,4 @@ function mountMarkupRoutes(router, { Model, name, logPrefix, logLabel, editRoles
   });
 }
 
-module.exports = { mountMarkupRoutes, deleteMarkupFiles };
+module.exports = { mountMarkupRoutes, deleteMarkupFiles, sniffImageExt, imageUpload, parseImages, withAuthorship, parseMarkStyle, parseMarks };

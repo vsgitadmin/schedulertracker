@@ -1,4 +1,5 @@
 "use client";
+import { PageSkeleton } from "../../components/Skeleton";
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import AppLayout from "../../components/AppLayout";
@@ -8,6 +9,7 @@ import SortableTh from "../../components/SortableTh";
 import { formatUsd } from "../../components/AmountCell";
 import { useAuth } from "../../lib/AuthContext";
 import { useProjectDashboard } from "../../hooks/useProjectDashboard";
+import { isAdminView } from "../../lib/roles";
 
 const STATUS_STYLES = {
   active: { label: "Active", bg: "#198754" },
@@ -17,10 +19,12 @@ const STATUS_STYLES = {
 };
 const STATUS_ORDER = ["active", "hold", "cancelled", "completed"];
 
-const MONEY_FIELDS = ["ofa", "fab", "invoiced_ofa", "invoiced_fab", "ofa_backlog", "fab_backlog"];
+const MONEY_FIELDS = ["po_value", "ofa", "fab", "invoiced_ofa", "invoiced_fab", "ofa_backlog", "fab_backlog"];
 
 /**
- * Project Dashboard (admin/finance) — one row per project: status, OFA and FAB
+ * Project Dashboard (admin/finance) — one row per project with a balance yet to
+ * invoice (non-zero OFA or FAB backlog): status, PO number and
+ * PO value (total project amount = OFA + FAB), OFA and FAB
  * values (the IFA/IFC amounts from the Percentage & Amount page), how much of
  * each has been invoiced (submissions with an invoice number on the Finance
  * Dashboard; OFA = OFA, Reapproval, Revision, For Review — FAB = FAB, Field
@@ -29,7 +33,7 @@ const MONEY_FIELDS = ["ofa", "fab", "invoiced_ofa", "invoiced_fab", "ofa_backlog
 export default function ProjectDashboardPage() {
   const { user, loading } = useAuth();
   const router = useRouter();
-  const canSee = !!user && ["admin", "finance"].includes(user.role);
+  const canSee = isAdminView(user) || user?.role === "finance";
 
   useEffect(() => {
     if (loading) return;
@@ -40,13 +44,12 @@ export default function ProjectDashboardPage() {
 
   const [statusFilter, setStatusFilter] = useState("all");
   const [search, setSearch] = useState("");
-  const [hideEmpty, setHideEmpty] = useState(false);
-  const { data, isLoading } = useProjectDashboard({ enabled: canSee, hideEmpty });
+  const { data, isLoading } = useProjectDashboard({ enabled: canSee });
   const [sortBy, setSortBy] = useState("project");
   const [sortDir, setSortDir] = useState("asc");
 
   const all = useMemo(() => data?.projects || [], [data]);
-  // Status counts come from the backend, after the hideEmpty filter.
+  // Status counts come from the backend, for the projects it returns.
   const counts = data?.counts || {};
 
   const rows = useMemo(() => {
@@ -54,7 +57,7 @@ export default function ProjectDashboardPage() {
     let list = all.filter(
       (p) =>
         (statusFilter === "all" || p.status === statusFilter) &&
-        (!q || p.project.toLowerCase().includes(q) || p.client.toLowerCase().includes(q))
+        (!q || p.project.toLowerCase().includes(q) || p.client.toLowerCase().includes(q) || (p.po_number || "").toLowerCase().includes(q))
     );
     const dir = sortDir === "desc" ? -1 : 1;
     const key = (p) => (sortBy === "status" ? STATUS_ORDER.indexOf(p.status) : p[sortBy]);
@@ -83,9 +86,7 @@ export default function ProjectDashboardPage() {
 
   if (loading || !user || !canSee) {
     return (
-      <div className="d-flex justify-content-center align-items-center" style={{ height: "100vh" }}>
-        <div className="spinner-border text-secondary" role="status" />
-      </div>
+      <PageSkeleton />
     );
   }
 
@@ -101,10 +102,10 @@ export default function ProjectDashboardPage() {
         theme="navy"
         icon="bi-building"
         title="Project Dashboard"
-        meta="OFA and FAB value, invoiced amount and backlog for every project"
+        meta="OFA and FAB value, invoiced amount and backlog for projects with a balance yet to invoice"
       />
 
-      <div className="d-flex flex-wrap gap-3 mb-3">
+      <div className="stats-bar">
         <StatPill num={counts.all || 0} label="All Projects" active={statusFilter === "all"} onClick={() => setStatusFilter("all")} />
         {STATUS_ORDER.map((s) => (
           <StatPill
@@ -121,27 +122,25 @@ export default function ProjectDashboardPage() {
       <div className="d-flex flex-wrap align-items-center gap-3 mb-3">
         <input
           className="form-control form-control-sm"
-          style={{ maxWidth: 320 }}
-          placeholder="Search project or client"
+          style={{ flex: "1 1 240px", maxWidth: 420 }}
+          placeholder="Search project, client or PO number"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
-        <div className="form-check mb-0">
-          <input className="form-check-input" type="checkbox" id="pd-hide-empty" checked={hideEmpty} onChange={(e) => setHideEmpty(e.target.checked)} />
-          <label className="form-check-label small" htmlFor="pd-hide-empty">Hide projects with no amounts</label>
-        </div>
         <span className="small text-muted ms-auto">
           OFA = OFA, Reapproval, Revision, For Review · FAB = FAB, Field Use · Invoiced = submissions with an invoice number
         </span>
       </div>
 
       <div className="table-wrap theme-navyblue">
-        <table className="table table-hover align-middle mb-0">
+        <table className="table table-hover align-middle mb-0 dash-table">
           <thead>
             <tr>
               <th style={{ width: 56 }}>Sl No</th>
               {th("project", "Project")}
               {th("status", "Status")}
+              {th("po_number", "PO Number")}
+              {th("po_value", "PO Value", "text-end")}
               {th("ofa", "OFA", "text-end")}
               {th("fab", "FAB", "text-end")}
               {th("invoiced_ofa", "Invoiced OFA", "text-end")}
@@ -154,11 +153,13 @@ export default function ProjectDashboardPage() {
             {rows.map((p, i) => (
               <tr key={p.project} style={{ "--bs-table-bg": i % 2 ? "#f1f3f5" : "#ffffff" }}>
                 <td className="text-muted">{i + 1}</td>
-                <td>
+                <td className="dash-col-text">
                   <a href={`/projects/${encodeURIComponent(p.project)}`} className="fw-semibold">{p.project}</a>
                   {p.client && <div className="small text-muted">{p.client}</div>}
                 </td>
                 <td><ProjectStatusBadge status={p.status} /></td>
+                <td className={p.po_number ? "text-nowrap" : "text-muted"}>{p.po_number || "—"}</td>
+                <Money value={p.po_value} title="Total project amount (OFA + FAB)" strong />
                 <Money value={p.ofa} />
                 <Money value={p.fab} />
                 <Money value={p.invoiced_ofa} title={`${p.invoiced_ofa_count} invoiced submission(s)`} />
@@ -169,7 +170,7 @@ export default function ProjectDashboardPage() {
             ))}
             {!rows.length && !isLoading && (
               <tr>
-                <td colSpan={9} className="text-center text-muted py-4">No projects match this filter.</td>
+                <td colSpan={11} className="text-center text-muted py-4">No projects match this filter.</td>
               </tr>
             )}
             {isLoading && <SkeletonRows />}
@@ -177,7 +178,7 @@ export default function ProjectDashboardPage() {
           {rows.length > 0 && (
             <tfoot>
               <tr className="fw-bold table-light">
-                <td colSpan={3}>Total ({rows.length} project{rows.length === 1 ? "" : "s"})</td>
+                <td colSpan={4}>Total ({rows.length} project{rows.length === 1 ? "" : "s"})</td>
                 {MONEY_FIELDS.map((f) => (
                   <Money key={f} value={totals[f]} backlog={f.endsWith("backlog")} />
                 ))}
@@ -204,6 +205,7 @@ function SkeletonRows({ count = 8 }) {
         <Bone w="35%" h={10} className="mt-2" />
       </td>
       <td><Bone w={64} h={18} /></td>
+      <td><Bone w={70} /></td>
       {MONEY_FIELDS.map((f) => (
         <td key={f}><Bone w={80} className="ms-auto" /></td>
       ))}
@@ -211,12 +213,12 @@ function SkeletonRows({ count = 8 }) {
   ));
 }
 
-function Money({ value, backlog = false, title }) {
+function Money({ value, backlog = false, title, strong = false }) {
   const n = Number(value) || 0;
   // A negative backlog means more was invoiced than the project's value.
   const className = backlog && n < 0 ? "text-danger" : !n ? "text-muted" : "";
   return (
-    <td className={`text-end text-nowrap ${className}`} title={title}>
+    <td className={`text-end text-nowrap ${className}${strong ? " fw-semibold" : ""}`} title={title}>
       {formatUsd(n)}
     </td>
   );

@@ -4,7 +4,9 @@ const mongoose = require("mongoose");
 const counterSchema = new mongoose.Schema({
   _id: { type: String, required: true },
   seq: { type: Number, default: 0 },
-});
+},
+  { timestamps: true } // createdAt / updatedAt, kept by Mongoose on every write
+);
 
 const Counter = mongoose.model("Counter", counterSchema);
 

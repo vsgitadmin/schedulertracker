@@ -1,5 +1,8 @@
 const { Settings } = require("../models");
 
+// Roles that can never be granted an edit/delete permission.
+const VIEW_ONLY_ROLES = ["client", "reviewer"];
+
 /** Finds the singleton settings doc, creating it (with defaults) on first use. */
 async function getSettings() {
   let doc = await Settings.findById("app").lean();
@@ -17,6 +20,7 @@ async function getSettings() {
  * can never silently drop a permission that was granted to them. `userId`
  * here should be the caller's *current* id (e.g. req.session.userId, set at
  * login — see middleware/auth.js — or a freshly-fetched user doc's `_id`).
+ * Client and reviewer logins are view only, so a list they were on before becoming one is ignored.
  */
 function hasId(list, userId) {
   if (!userId) return false;
@@ -28,7 +32,7 @@ function hasId(list, userId) {
 async function canEditInvoiceReleased(userId, role) {
   if (role === "admin") return true;
   const settings = await getSettings();
-  return hasId(settings.invoiceReleaseEditors, userId);
+  return !VIEW_ONLY_ROLES.includes(role) && hasId(settings.invoiceReleaseEditors, userId);
 }
 
 /** Admins can always update records; everyone else needs to be on the configured list
@@ -36,7 +40,7 @@ async function canEditInvoiceReleased(userId, role) {
 async function canUpdateRecords(userId, role) {
   if (role === "admin") return true;
   const settings = await getSettings();
-  return hasId(settings.recordUpdaters, userId);
+  return !VIEW_ONLY_ROLES.includes(role) && hasId(settings.recordUpdaters, userId);
 }
 
 /** Admins can always delete records; everyone else needs to be on the configured list
@@ -44,7 +48,7 @@ async function canUpdateRecords(userId, role) {
 async function canDeleteRecords(userId, role) {
   if (role === "admin") return true;
   const settings = await getSettings();
-  return hasId(settings.recordDeleters, userId);
+  return !VIEW_ONLY_ROLES.includes(role) && hasId(settings.recordDeleters, userId);
 }
 
 /** Admins and coordinators can always delete Change Orders; everyone else needs to be on
@@ -53,7 +57,7 @@ async function canDeleteRecords(userId, role) {
 async function canDeleteChangeOrders(userId, role) {
   if (role === "admin" || role === "coordinator") return true;
   const settings = await getSettings();
-  return hasId(settings.coDeleters, userId);
+  return !VIEW_ONLY_ROLES.includes(role) && hasId(settings.coDeleters, userId);
 }
 
 /** Admins and coordinators can always delete RFIs; everyone else needs to be on the
@@ -61,7 +65,7 @@ async function canDeleteChangeOrders(userId, role) {
 async function canDeleteRfis(userId, role) {
   if (role === "admin" || role === "coordinator") return true;
   const settings = await getSettings();
-  return hasId(settings.rfiDeleters, userId);
+  return !VIEW_ONLY_ROLES.includes(role) && hasId(settings.rfiDeleters, userId);
 }
 
 /** Admins can always edit the Completed Log; everyone else needs to be on the configured
@@ -69,11 +73,19 @@ async function canDeleteRfis(userId, role) {
 async function canEditCompletedLog(userId, role) {
   if (role === "admin") return true;
   const settings = await getSettings();
-  return hasId(settings.completedLogEditors, userId);
+  return !VIEW_ONLY_ROLES.includes(role) && hasId(settings.completedLogEditors, userId);
+}
+
+/** Extra team names configured on the Settings page (Teams section). */
+async function getCustomTeams() {
+  const settings = await getSettings();
+  return settings.teams || [];
 }
 
 module.exports = {
+  VIEW_ONLY_ROLES,
   getSettings,
+  getCustomTeams,
   canEditInvoiceReleased,
   canUpdateRecords,
   canDeleteRecords,

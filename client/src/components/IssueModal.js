@@ -53,7 +53,7 @@ const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Mat
  * to be saved, and a drop/paste zone — pasting a screenshot straight from the
  * clipboard (Win+Shift+S → Ctrl+V) is the quickest way to attach an email.
  */
-function AttachmentField({ label, hint, issueId, existing, pending, setPending, onRemoveExisting, canRemove, onPreview }) {
+function AttachmentField({ label, hint, issueId, existing, pending, setPending, onRemoveExisting, canRemove, onPreview, readOnly }) {
   const inputRef = useRef(null);
   const zoneRef = useRef(null);
   const [dragOver, setDragOver] = useState(false);
@@ -72,7 +72,8 @@ function AttachmentField({ label, hint, issueId, existing, pending, setPending, 
       <label className="form-label small mb-1 fw-semibold" onClick={() => zoneRef.current?.focus()}>{label}</label>
       {/* Clicking the zone only selects it (focus) so Ctrl+V pastes into it; the
           "Choose file" button opens the file picker. */}
-      <div
+      {readOnly && !existing.length && <div className="small text-muted">None</div>}
+      {!readOnly && <div
         ref={zoneRef}
         className={`issue-drop${dragOver ? " drag" : ""}${selected ? " selected" : ""}`}
         tabIndex={0}
@@ -139,7 +140,7 @@ function AttachmentField({ label, hint, issueId, existing, pending, setPending, 
             e.target.value = "";
           }}
         />
-      </div>
+      </div>}
 
       {(existing.length > 0 || pending.length > 0) && (
         <div className="issue-att-grid">
@@ -190,7 +191,7 @@ export function AttachmentTile({ name, type, meta, url, onPreview, onRemove }) {
   );
 }
 
-function PendingTile({ file, onRemove }) {
+export function PendingTile({ file, onRemove }) {
   const isImage = file.type.startsWith("image/");
   const [src, setSrc] = useState("");
   useEffect(() => {
@@ -214,8 +215,9 @@ function PendingTile({ file, onRemove }) {
   );
 }
 
-/** Log a new client issue (no `issue`) or view/edit/classify an existing one. */
-export default function IssueModal({ open, issue, onClose, user, projectDetails }) {
+/** Log a new client issue (no `issue`) or view/edit/classify an existing one.
+ * `readOnly` (reviewer): the same form with its fields locked and no Save. */
+export default function IssueModal({ open, issue, onClose, user, projectDetails, readOnly = false }) {
   const toast = useToast();
   const save = useSaveIssue();
   const removeAttachment = useDeleteIssueAttachment();
@@ -280,16 +282,17 @@ export default function IssueModal({ open, issue, onClose, user, projectDetails 
                 {issue.updated_by && <> · last updated by {issue.updated_by}</>}
               </span>
             )}
-            <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
-            <button type="submit" form="issue-form" className="btn btn-primary" disabled={save.isPending}>
+            <button type="button" className="btn btn-secondary" onClick={onClose}>{readOnly ? "Close" : "Cancel"}</button>
+            {!readOnly && <button type="submit" form="issue-form" className="btn btn-primary" disabled={save.isPending}>
               {save.isPending ? <span className="spinner-border spinner-border-sm" /> : <i className="bi bi-check-lg" />}{" "}
               {issue ? "Save Changes" : "Log Issue"}
-            </button>
+            </button>}
           </>
         }
       >
         <form id="issue-form" onSubmit={submit}>
           <div className="issue-section-title"><i className="bi bi-envelope-exclamation" /> Issue from client</div>
+          <fieldset disabled={readOnly}>
           <div className="row g-2 mb-2">
             <div className="col-md-8">
               <label className="form-label small mb-1">Subject / Issue <span className="text-danger">*</span></label>
@@ -325,6 +328,7 @@ export default function IssueModal({ open, issue, onClose, user, projectDetails 
               <textarea className="form-control" rows={2} value={form.description} onChange={set("description")} placeholder="Summary of what the client reported" />
             </div>
           </div>
+          </fieldset>
           <AttachmentField
             label="Client's issue email (screenshot or the email file)"
             hint="Images, PDF, .eml or .msg — up to 25MB each"
@@ -335,9 +339,11 @@ export default function IssueModal({ open, issue, onClose, user, projectDetails 
             onRemoveExisting={onRemoveExisting}
             canRemove={canRemove}
             onPreview={setPreview}
+            readOnly={readOnly}
           />
 
           <div className="issue-section-title mt-3"><i className="bi bi-clipboard-check" /> Review outcome</div>
+          <fieldset disabled={readOnly}>
           <div className="issue-status-pick mb-2">
             {ISSUE_STATUSES.map((s) => (
               <button
@@ -354,12 +360,14 @@ export default function IssueModal({ open, issue, onClose, user, projectDetails 
               </button>
             ))}
           </div>
+          </fieldset>
           {(form.status !== "Under Review" || existing.some((a) => a.kind === "response")) && (
             <>
+              <fieldset disabled={readOnly}>
               <div className="row g-2 mb-2">
                 <div className="col-md-4">
                   <label className="form-label small mb-1">Response date</label>
-                  <input type="date" className="form-control" value={form.response_date || today()} onChange={set("response_date")} />
+                  <input type="date" className="form-control" value={form.response_date || (readOnly ? "" : today())} onChange={set("response_date")} />
                 </div>
                 <div className="col-md-8">
                   <label className="form-label small mb-1">Response notes</label>
@@ -372,6 +380,7 @@ export default function IssueModal({ open, issue, onClose, user, projectDetails 
                   />
                 </div>
               </div>
+              </fieldset>
               <AttachmentField
                 label="Our response email (screenshot or the email file)"
                 hint="Images, PDF, .eml or .msg — up to 25MB each"
@@ -382,6 +391,7 @@ export default function IssueModal({ open, issue, onClose, user, projectDetails 
                 onRemoveExisting={onRemoveExisting}
                 canRemove={canRemove}
                 onPreview={setPreview}
+                readOnly={readOnly}
               />
             </>
           )}
