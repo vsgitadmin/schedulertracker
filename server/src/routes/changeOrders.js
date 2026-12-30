@@ -1,6 +1,6 @@
 const mongoose = require("mongoose");
 const createSafeRouter = require("../utils/safeRouter");
-const { ChangeOrder, Record, CompletedLog } = require("../models");
+const { User, ChangeOrder, Record, CompletedLog } = require("../models");
 const { requireAuth, requireRole, viewerOf } = require("../middleware/auth");
 const { writeLog } = require("../services/logging");
 const statusEngine = require("../services/statusEngine");
@@ -78,6 +78,34 @@ async function filterChangeOrdersForViewer(rows, username, role) {
  * PE fee stay admin/management-only (see the routes below). */
 const CO_EDIT_ROLES = ["admin", "management", "team_lead", "coordinator"];
 
+/** Whether a team lead may edit this CO: one they raised, or one a coordinator raised for their
+ * team. When that CO has no team (its project had no submissions yet), the coordinator must be linked to them. */
+async function isTeamLeadsCo(co, username) {
+  if (co.createdBy === username) return true;
+  const creator = await User.findOne({ username: co.createdBy, role: "coordinator" }).select("linkedTls").lean();
+  if (!creator) return false;
+  const me = username.toLowerCase();
+  const team = (co.team || "").toLowerCase();
+  return team ? teamMatch(team, me) : (creator.linkedTls || []).some((t) => t.toLowerCase() === me);
+}
+
+/** The 403 message when a team lead or coordinator can't edit this CO, else null (always null for other
+ * roles). `editTerms` as in coordinatorCoError: also refuse once Approved or released / invoiced. */
+async function coEditError(req, co, { editTerms = true } = {}) {
+  if (req.session.role !== "team_lead" || !co) return coordinatorCoError(req, co, { editTerms });
+  if (!(await isTeamLeadsCo(co, req.session.username))) {
+    return "You can only edit change orders you created, or that a coordinator created for your team.";
+  }
+  return editTerms ? coLockedError(co) : null;
+}
+
+/** Why a CO's terms are locked for team leads and coordinators, or null. */
+function coLockedError(co) {
+  if (co.approval === "Approved") return "This change order is already approved and can't be edited.";
+  if (co.releasedToFinance || co.invoiceReleased === "Yes") return "This change order has been released and can't be edited.";
+  return null;
+}
+
 /** A coordinator may only touch COs they can see (their linked teams' — same rule
  * as the list, filterChangeOrdersForViewer). With `editTerms`, also the team-lead
  * locks: no edits once Approved or released to finance / invoiced. Returns the 403
@@ -86,10 +114,7 @@ async function coordinatorCoError(req, co, { editTerms = true } = {}) {
   if (req.session.role !== "coordinator" || !co) return null;
   const visible = await filterChangeOrdersForViewer([co], req.session.username, "coordinator");
   if (!visible.length) return "This change order isn't in one of your linked teams.";
-  if (!editTerms) return null;
-  if (co.approval === "Approved") return "This change order is already approved and can't be edited.";
-  if (co.releasedToFinance || co.invoiceReleased === "Yes") return "This change order has been released and can't be edited.";
-  return null;
+  return editTerms ? coLockedError(co) : null;
 }
 
 /** Client Approved Yes/No/Void + its date from the create/edit body. Returns
@@ -351,7 +376,9 @@ router.get("/", requireAuth, async (req, res) => {
     // Admin/management-created COs keep the old rule: any admin/management can set approval.
     const canApprove =
       req.session.role === "admin" || (role === "management" && (!co.requiresApproval || approvers.includes(username)));
-    out.push({ ...toRow(co), approvers, can_approve: canApprove });
+    // Team leads: whether this CO is theirs to edit while it's still open (the client adds the open check).
+    const ownCo = role === "team_lead" ? { is_own: await isTeamLeadsCo(co, username) } : {};
+    out.push({ ...toRow(co), approvers, can_approve: canApprove, ...ownCo });
   }
   res.json({ change_orders: out });
 });
@@ -481,29 +508,19 @@ router.post("/", requireRole(...CO_EDIT_ROLES), async (req, res) => {
 });
 
 /** PUT /api/change-orders/:id — edit an existing change order (admin/management,
- * or the team lead who raised it until it's Approved or released to finance /
+ * or the team lead who raised it or whose coordinator raised it for their team (isTeamLeadsCo), until it's Approved or released to finance /
  * invoiced — saving a Rejected one resubmits it as Pending). A coordinator gets the
  * same limits on any CO in their linked teams, not just ones they raised. */
 router.put("/:id", requireRole(...CO_EDIT_ROLES), async (req, res) => {
   const user = req.session.username;
   const role = req.session.role;
-  const isTl = role === "team_lead";
-  const isRestricted = isTl || role === "coordinator";
+  const isRestricted = role === "team_lead" || role === "coordinator";
   const b = req.body;
   try {
     const existing = await ChangeOrder.findById(req.params.id);
     if (!existing) return res.status(404).json({ ok: false, error: "Change order not found." });
-    const coordErr = await coordinatorCoError(req, existing);
-    if (coordErr) return res.status(403).json({ ok: false, error: coordErr });
-    if (isTl && existing.createdBy !== user) {
-      return res.status(403).json({ ok: false, error: "You can only edit change orders you created." });
-    }
-    if (isTl && existing.approval === "Approved") {
-      return res.status(403).json({ ok: false, error: "This change order is already approved and can't be edited." });
-    }
-    if (isTl && (existing.releasedToFinance || existing.invoiceReleased === "Yes")) {
-      return res.status(403).json({ ok: false, error: "This change order has been released and can't be edited." });
-    }
+    const editErr = await coEditError(req, existing);
+    if (editErr) return res.status(403).json({ ok: false, error: editErr });
 
     const project = String(b.project || "").trim();
     const coNumber = String(b.co_number || "").trim();
@@ -584,7 +601,7 @@ router.put("/:id", requireRole(...CO_EDIT_ROLES), async (req, res) => {
 
 /** POST /api/change-orders/:id/application — saves just the CO application PDF
  * details ("Download Application" in the CO edit modal). Same roles as
- * editing a CO; a team lead only for COs they raised. Unlike PUT it isn't blocked
+ * editing a CO; a team lead only for COs they may edit (isTeamLeadsCo). Unlike PUT it isn't blocked
  * once the CO is approved/released (it's paperwork, not the CO's terms), and it
  * doesn't bump updatedAt, so it doesn't show up as a CO edit in Activity. */
 router.post("/:id/application", requireRole(...CO_EDIT_ROLES), async (req, res) => {
@@ -592,11 +609,8 @@ router.post("/:id/application", requireRole(...CO_EDIT_ROLES), async (req, res) 
   try {
     const co = await ChangeOrder.findById(req.params.id);
     if (!co) return res.status(404).json({ ok: false, error: "Change order not found." });
-    if (req.session.role === "team_lead" && co.createdBy !== user) {
-      return res.status(403).json({ ok: false, error: "You can only update change orders you created." });
-    }
-    const coordErr = await coordinatorCoError(req, co, { editTerms: false });
-    if (coordErr) return res.status(403).json({ ok: false, error: coordErr });
+    const editErr = await coEditError(req, co, { editTerms: false });
+    if (editErr) return res.status(403).json({ ok: false, error: editErr });
     const application = parseApplication(req.body?.application, user);
     if (!application) return res.status(400).json({ ok: false, error: "No application details sent." });
     co.application = application;
@@ -913,19 +927,12 @@ router.get("/backfill-team", requireRole("admin"), async (req, res) => {
 const CO_MARKUP_ROLES = CO_EDIT_ROLES;
 
 /** Same team-lead/coordinator limits as PUT /:id: a team lead may only mark up COs
- * they created, a coordinator only COs in their linked teams — both until they're
+ * they or their team's coordinator created, a coordinator only COs in their linked teams — both until they're
  * Approved or released. Returns the 403 message, or null. */
 async function coMarkupEditError(req, id) {
-  if (req.session.role === "coordinator") {
-    return coordinatorCoError(req, await ChangeOrder.findById(id).select("team approval releasedToFinance invoiceReleased").lean());
-  }
-  if (req.session.role !== "team_lead") return null;
-  const co = await ChangeOrder.findById(id).select("createdBy approval releasedToFinance invoiceReleased").lean();
-  if (!co) return null; // the route itself answers 404
-  if (co.createdBy !== req.session.username) return "You can only mark up change orders you created.";
-  if (co.approval === "Approved") return "This change order is already approved and can't be edited.";
-  if (co.releasedToFinance || co.invoiceReleased === "Yes") return "This change order has been released and can't be edited.";
-  return null;
+  if (!["team_lead", "coordinator"].includes(req.session.role)) return null;
+  // A CO that doesn't exist passes: the route itself answers 404.
+  return coEditError(req, await ChangeOrder.findById(id).select("createdBy team approval releasedToFinance invoiceReleased").lean());
 }
 
 async function requireCoMarkupEdit(req, res, next) {

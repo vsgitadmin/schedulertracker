@@ -309,8 +309,8 @@ export default function SubmissionOverview({
   // regardless of the separate can_update_records setting (which only
   // governs editing Submission Details rows).
   const canEditCoRfi = canEdit && user?.role !== "user";
-  // Team leads can raise COs (no approval needed) but only edit their own, and
-  // only until approved or released — mirrors PUT /api/change-orders/:id.
+  // Team leads can raise COs (no approval needed) but only edit their own or ones a
+  // coordinator raised for their team (is_own, set by the server), and only until approved or released — mirrors PUT /api/change-orders/:id.
   // Not gated by can_update_records, which only governs Submission Details rows.
   const isTeamLead = user?.role === "team_lead";
   // Coordinators are "user"-role accounts plus full CO/RFI CRUD on the detail page:
@@ -321,7 +321,7 @@ export default function SubmissionOverview({
   const coStillOpen = (co) => co.approval !== "Approved" && !co.released_to_finance && co.invoice_released !== "Yes";
   const canEditCo = (co) =>
     isTeamLead
-      ? co.created_by === user?.username && coStillOpen(co)
+      ? (co.created_by === user?.username || !!co.is_own) && coStillOpen(co)
       : isCoordinator
         ? coStillOpen(co)
         : canEditCoRfi;
@@ -332,7 +332,7 @@ export default function SubmissionOverview({
   // Only admins approve RFIs (any type) and answer them directly — mirrors RFI_APPROVER_ROLES in rfis.js.
   const canApproveRfi = user?.role === "admin";
   // Change Order markups — same roles server-side (changeOrders.js CO_MARKUP_ROLES),
-  // plus canEditCo's team-lead limits (own CO, not yet approved/released).
+  // plus canEditCo's team-lead limits (own or their coordinator's CO, not yet approved/released).
   const canMarkupCo = (co) => canEditRfi && canEditCo(co);
   const [markupCoId, setMarkupCoId] = useState(null); // id of the CO opened in the Mark Up workspace, or null
   const [coSavedDetails, setCoSavedDetails] = useState(null); // fields last saved from the workspace's Details, for the edit modal under it

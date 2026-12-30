@@ -63,7 +63,7 @@ export default function BulkUploadPage() {
         theme="indigo"
         icon="bi-cloud-upload-fill"
         title="Bulk Upload"
-        meta="Import CSV data straight into a MongoDB collection"
+        meta="Import Excel or CSV data straight into a MongoDB collection"
       />
 
       <div className="card-form" style={{ maxWidth: 640 }}>
@@ -77,7 +77,7 @@ export default function BulkUploadPage() {
           {selected && (
             <div className="mb-3">
               <p className="text-muted small mb-1">
-                Expected column order (no header row): <code>{selected.columns}</code>
+                Expected column order: <code>{selected.columns}</code>
               </p>
               {canUpload && <button type="button" className="btn btn-sm btn-outline-secondary" onClick={handleDownloadSample} disabled={sampleBusy}>
                 <i className="bi bi-file-earmark-excel" /> {sampleBusy ? "Preparing…" : "Download Sample (.xlsx)"}
@@ -86,8 +86,8 @@ export default function BulkUploadPage() {
           )}
 
           {canUpload && <>
-          <label className="form-label">CSV File</label>
-          <input type="file" className="form-control mb-3" accept=".csv" onChange={(e) => setFile(e.target.files?.[0])} required />
+          <label className="form-label">Excel or CSV File</label>
+          <input type="file" className="form-control mb-3" accept=".xlsx,.csv" onChange={(e) => setFile(e.target.files?.[0])} required />
 
           <button type="submit" className="btn btn-dark" disabled={busy || !file}>
             <i className="bi bi-upload" /> {busy ? "Uploading…" : "Upload"}
@@ -120,14 +120,14 @@ export default function BulkUploadPage() {
       <div className="card-form" style={{ maxWidth: 640 }}>
         <div className="section-title"><i className="bi bi-info-circle" /> Notes</div>
         <ul className="small text-muted mb-0">
-          <li>Files must be plain CSV with <strong>no header row</strong> (except Clients &amp; Projects, where it&apos;s optional) — columns in the exact order shown above (matches a direct Postgres <code>COPY ... TO CSV</code> export).</li>
+          <li>Upload an Excel (<strong>.xlsx</strong>) or CSV file with the columns in the exact order shown above. A header row with these column names is optional. In Excel, only the <strong>first sheet</strong> is read.</li>
           <li><strong>Records</strong> and <strong>Users</strong> are upserted by their natural key (record ID / username) — safe to re-run.</li>
           <li><strong>Records</strong>: the <code>billable</code> column accepts <code>Yes</code>/<code>true</code>/<code>1</code> (anything else is No). It only sets the record&apos;s Billable flag — Change Orders are not created automatically; add them from the Change Orders screen.</li>
           <li><strong>Records</strong>: <code>invoice_released</code> accepts <code>Yes</code>/<code>No</code> (or blank) and <code>percentage</code> accepts a number 0–100 (decimals allowed) — both map onto the same fields the Management/Records views already show. Note the column order: <code>percentage</code> comes before <code>billable</code>, which comes before <code>invoice_released</code>.</li>
           <li><strong>Teams / Projects / Clients</strong> are upserted by name.</li>
-          <li><strong>Clients &amp; Projects</strong>: one row per project — creates the client and project if new, and links the project to that client. Repeat the client name on multiple rows to give it several projects. Everything after <code>project</code> is optional, and a blank cell keeps the project&apos;s current value. <code>team</code> must be the username of a team lead or management user; that team can then open the project.</li>
-          <li><strong>Clients &amp; Projects</strong> has the same columns as <strong>Export Projects</strong> on the Projects page: edit that file, save it as <strong>CSV UTF-8</strong> and upload it here. Its header row can stay.</li>
-          <li>The <strong>Download Sample (.xlsx)</strong> button gives you a template with a header row and a couple of example rows for whichever collection is selected — delete the header row and save as CSV before uploading.</li>
+          <li><strong>Clients &amp; Projects</strong>: one row per project — creates the client and project if new, and links the project to that client. Repeat the client name on multiple rows to give it several projects. Everything after <code>project</code> is optional, and a blank cell keeps the project&apos;s current value. <code>team</code> must be the username of a team lead or management user; that team can then open the project. <code>client_project_manager_email</code> can hold several addresses separated by commas (they replace the project&apos;s current list); a client login sees the project only if its email is one of them.</li>
+          <li><strong>Clients &amp; Projects</strong> has the same columns as <strong>Export Projects</strong> on the Projects page: edit that Excel file and upload it here as it is.</li>
+          <li>The <strong>Download Sample (.xlsx)</strong> button gives you a template with a header row and a couple of example rows for whichever collection is selected — replace the example rows with your data and upload it.</li>
           <li><strong>Users</strong> also links to <strong>Teams</strong>: any name in the <code>allowed_teams</code> column that doesn&apos;t already exist as a Team is created automatically.</li>
           <li><strong>Activity Log / Completed Log / Editing Log / Request Log</strong> are pure event history — each upload appends new rows, so avoid uploading the same file twice.</li>
           <li><strong>Hold Data</strong> merges into the matching record&apos;s hold attachment fields — it does not copy the actual image files, only the filename reference.</li>

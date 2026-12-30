@@ -1,8 +1,9 @@
 /**
- * Generic CSV bulk-uploader for the admin "Bulk Upload" page. Built against
+ * Generic CSV / Excel bulk-uploader for the admin "Bulk Upload" page. Built against
  * the real Postgres CSV dumps under `psql/` (records.csv, users.csv, etc.) —
  * those files have NO header row, so each collection is parsed by a fixed
  * column order matched empirically against the samples, not by header name.
+ * An .xlsx (first sheet) is read into the same rows of strings; a header row is dropped if there is one.
  */
 const { parse } = require("csv-parse/sync");
 const ExcelJS = require("exceljs");
@@ -69,6 +70,62 @@ function parseCsv(buffer) {
   });
 }
 
+/** An error the admin can fix by uploading a different file (answered with 400). */
+const badFile = (message) => Object.assign(new Error(message), { status: 400 });
+
+/** An Excel cell's value as the text a CSV would have. */
+function cellText(value, numFmt = "") {
+  if (value == null) return "";
+  if (value instanceof Date) {
+    if (isNaN(value.getTime())) return "";
+    const iso = value.toISOString(); // Excel dates have no time zone; exceljs reads them as UTC
+    return iso.slice(11, 19) === "00:00:00" ? iso.slice(0, 10) : `${iso.slice(0, 10)} ${iso.slice(11, 19)}`;
+  }
+  if (typeof value === "number") {
+    // A cell shown as 35% holds 0.35.
+    return String(numFmt.includes("%") ? parseFloat((value * 100).toFixed(10)) : value);
+  }
+  if (typeof value === "object") {
+    if (value.richText) return value.richText.map((t) => t.text).join("");
+    if ("text" in value) return cellText(value.text); // a link, e.g. an email address
+    if ("formula" in value || "sharedFormula" in value) return cellText(value.result, numFmt);
+    return ""; // an error such as #REF!
+  }
+  return String(value);
+}
+
+/** The first sheet of an .xlsx as rows of `width` strings, blank rows left out. */
+async function parseExcel(buffer, width) {
+  const wb = new ExcelJS.Workbook();
+  try {
+    await wb.xlsx.load(buffer);
+  } catch {
+    throw badFile("This Excel file could not be read. Save it again as .xlsx and retry.");
+  }
+  const rows = [];
+  wb.worksheets[0]?.eachRow((row) => {
+    const cells = Array.from({ length: width }, (_, i) => {
+      const cell = row.getCell(i + 1);
+      return cellText(cell.value, cell.numFmt || "");
+    });
+    if (cells.some((c) => c.trim())) rows.push(cells);
+  });
+  return rows;
+}
+
+/** The uploaded file's rows. The type is told from its content, not its name. */
+async function parseRows(buffer, columns) {
+  const isZip = buffer.subarray(0, 4).toString("latin1") === "PK\x03\x04"; // .xlsx is a zip
+  if (buffer.subarray(0, 4).toString("hex") === "d0cf11e0") {
+    throw badFile("This is an old (.xls) or password-protected Excel file. Save it as an unprotected .xlsx and retry.");
+  }
+  const rows = isZip ? await parseExcel(buffer, columns.length) : parseCsv(buffer);
+  // A header row (as in the sample and Export Projects) starts with the names of the first columns.
+  const key = (s) => String(s ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  const isHeader = rows.length > 0 && columns.slice(0, 2).every((c, i) => key(rows[0][i]) === key(c));
+  return isHeader ? rows.slice(1) : rows;
+}
+
 /**
  * Each handler receives the raw parsed rows (arrays of strings) and does its
  * own upsert/insert. Returns { inserted, updated, skipped, errors }.
@@ -85,13 +142,12 @@ const HANDLERS = {
   // says, since that's the whole point of this collection. The rest are the
   // Add/Edit Project details, all optional: a blank (or missing) cell keeps
   // what the project has. Same columns as Export Projects (routes/projects.js),
-  // so its file can be saved as CSV and uploaded back, header row included.
+  // so its file can be edited and uploaded back.
   clients_projects: async (rows) => {
     let inserted = 0, updated = 0, skipped = 0;
     const errors = [];
     let projectsLinked = 0;
     const cell = (row, i) => String(row[i] ?? "").trim();
-    if (rows.length && cell(rows[0], 0).toLowerCase() === "client" && cell(rows[0], 1).toLowerCase() === "project") rows = rows.slice(1);
     const teams = new Map((await getTeamsFromUsers()).map((t) => [t.toLowerCase(), t]));
     // The export lists projects without a client under "Unassigned" — not a client to create.
     const unassignedIsClient = !!(await Client.exists({ name: "Unassigned" }));
@@ -447,7 +503,9 @@ const COLLECTIONS = [
 async function runBulkUpload(collectionKey, buffer, uploadedBy) {
   const handler = HANDLERS[collectionKey];
   if (!handler) throw new Error(`Unknown collection '${collectionKey}'.`);
-  const rows = parseCsv(buffer);
+  const columns = COLLECTIONS.find((c) => c.key === collectionKey).columns.split(",").map((c) => c.trim());
+  const rows = await parseRows(buffer, columns);
+  if (!rows.length) throw badFile("The file has no data rows.");
   return handler(rows, uploadedBy);
 }
 
@@ -460,7 +518,7 @@ const SAMPLES = {
   projects: [["2516 City Of Tampa"], ["2546 Johns Hopkins All Children's Hospital"]],
   clients: [["Morrow Steel"], ["Acme Fabrication"]],
   clients_projects: [
-    ["Morrow Steel", "2516 City Of Tampa", "Dhanil Kumar", "2516", "John Smith", "john@client.com", "PO-12345"],
+    ["Morrow Steel", "2516 City Of Tampa", "Dhanil Kumar", "2516", "John Smith", "john@client.com, mary@client.com", "PO-12345"],
     ["Morrow Steel", "2546 Johns Hopkins All Children's Hospital", "", "2546", "", "", ""],
     ["Acme Fabrication", "3010 Riverside Tower"],
   ],

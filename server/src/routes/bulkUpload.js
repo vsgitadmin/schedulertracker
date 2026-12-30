@@ -12,7 +12,7 @@ router.get("/collections", requireRole("admin"), (req, res) => {
   res.json({ collections: COLLECTIONS });
 });
 
-/** GET /api/bulk-upload/sample/:collection — admin only, downloadable .xlsx showing the expected column order + example rows. Save as CSV (no header row) before re-uploading. */
+/** GET /api/bulk-upload/sample/:collection — admin only, downloadable .xlsx showing the expected column order + example rows. It can be filled in and uploaded as it is. */
 router.get("/sample/:collection", requireRole("admin"), async (req, res) => {
   const collection = String(req.params.collection || "").trim();
   if (!COLLECTIONS.some((c) => c.key === collection)) {
@@ -25,7 +25,7 @@ router.get("/sample/:collection", requireRole("admin"), async (req, res) => {
   res.end();
 });
 
-/** POST /api/bulk-upload — admin only. multipart: collection, file (CSV, no header row). */
+/** POST /api/bulk-upload — admin only. multipart: collection, file (CSV or .xlsx; a header row is optional). */
 router.post("/", requireRole("admin"), upload.single("file"), async (req, res) => {
   const collection = String(req.body.collection || "").trim();
   if (!req.file) return res.status(400).json({ ok: false, error: "No file uploaded." });
@@ -42,7 +42,7 @@ router.post("/", requireRole("admin"), upload.single("file"), async (req, res) =
     );
     res.json({ ok: true, collection, ...result });
   } catch (e) {
-    res.status(500).json({ ok: false, error: e.message });
+    res.status(e.status || 500).json({ ok: false, error: e.message });
   }
 });
 
