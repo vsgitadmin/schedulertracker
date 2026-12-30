@@ -7,7 +7,7 @@ const { writeLog } = require("../services/logging");
 const { loadRecords } = require("../services/recordVisibility");
 const { membersOnLeaveByHoliday, isTeamOnLeave } = require("../services/holidayImpact");
 const { loadTeams, teamsOfHoliday, clientTeamNames } = require("../services/holidayTeams");
-const { holidaysForTeam, projectsByTeam, clientRowsDue, staffRowsDue } = require("../services/holidayProjects");
+const { holidaysForTeam, projectsByTeam, clientRowsDueFrom, staffRowsDueFrom } = require("../services/holidayProjects");
 const { DEFAULT_MESSAGES, getHolidayMessages, parseHolidayMessages } = require("../services/holidayMessages");
 
 const router = createSafeRouter();
@@ -179,18 +179,18 @@ router.get("/for-team", requireAuth, async (req, res) => {
 });
 
 /** GET /api/holidays/:id/projects — any signed-in user: the teams on this holiday, each with the projects that
- * have a submission due that day (services/holidayProjects.js). A client gets only its own projects. */
+ * have a submission due on or after that day (services/holidayProjects.js). A client gets only its own projects. */
 router.get("/:id/projects", requireAuth, async (req, res) => {
   const h = mongoose.isValidObjectId(req.params.id) ? await Holiday.findById(req.params.id).lean() : null;
   if (!h) return res.status(404).json({ ok: false, error: "Holiday not found." });
   if (req.session.role !== "client") {
-    return res.json(await projectsByTeam([h], await staffRowsDue(viewerOf(req), h.date), false));
+    return res.json(await projectsByTeam([h], await staffRowsDueFrom(viewerOf(req), h.date), false));
   }
   const user = await User.findById(req.session.userId).select("role clientName").lean();
   const clientName = user?.role === "client" ? user.clientName : "";
   // The client's calendar shows these as one row (mergeForClient).
   const merged = (await Holiday.find({ date: h.date }).lean()).filter((x) => x.name.toLowerCase() === h.name.toLowerCase());
-  res.json(await projectsByTeam(merged, clientName ? await clientRowsDue(clientName, h.date) : [], true));
+  res.json(await projectsByTeam(merged, clientName ? await clientRowsDueFrom(clientName, h.date) : [], true));
 });
 
 /** POST /api/holidays — admin only. Body: { date: "YYYY-MM-DD", day, name, type, department_ids, zonal_team_ids }. */

@@ -3,27 +3,24 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import Modal from "./Modal";
 
-function TeamBranch({ icon = "bi-people-fill", name, note, projects, dateText }) {
+function TeamBranch({ icon = "bi-people-fill", name, note, projects }) {
   return (
     <li>
       <div className="holiday-tree-team">
         <i className={`bi ${icon}`} /> <span>{name}{note && <span className="text-muted fw-normal"> – {note}</span>}</span>
       </div>
       <ul>
-        {projects.map((p) => (
-          <li key={p.name}>
-            <a href={`/projects/${encodeURIComponent(p.name)}`}>{p.name}</a> ({dateText})
-            {p.submissions > 1 && <span className="text-muted small"> · {p.submissions} submissions</span>}
-          </li>
+        {projects.map((name) => (
+          <li key={name}><a href={`/projects/${encodeURIComponent(name)}`}>{name}</a></li>
         ))}
-        {!projects.length && <li className="text-muted small">No submissions on this day</li>}
+        {!projects.length && <li className="text-muted small">No jobs</li>}
       </ul>
     </li>
   );
 }
 
 /** Holiday Calendar info button: a tree of the teams on `holiday` and, under each, the projects with a
- * submission due that day (GET /holidays/:id/projects). Closed when `holiday` is null. */
+ * submission due on or after that day (GET /holidays/:id/projects). Closed when `holiday` is null. */
 export default function HolidayInfoModal({ holiday, dateText, isAdmin, onClose }) {
   const { data, error } = useQuery({
     queryKey: ["holidays", "projects", holiday?._id],
@@ -39,10 +36,10 @@ export default function HolidayInfoModal({ holiday, dateText, isAdmin, onClose }
         <div className="text-muted"><span className="spinner-border spinner-border-sm" /> Loading…</div>
       ) : (
         <>
-          <p className="small text-muted">Teams on holiday, and the projects with a submission date on this day.</p>
+          <p className="small text-muted">Teams on holiday, and their jobs with a submission on or after this day.</p>
           <ul className="holiday-tree">
-            {data.teams.map((t) => <TeamBranch key={t.name} name={t.name} note={t.department} projects={t.projects} dateText={dateText} />)}
-            {data.unassigned.length > 0 && <TeamBranch icon="bi-question-circle" name="Team not assigned" projects={data.unassigned} dateText={dateText} />}
+            {data.teams.map((t) => <TeamBranch key={t.name} name={t.name} note={t.department} projects={t.projects} />)}
+            {data.unassigned.length > 0 && <TeamBranch icon="bi-question-circle" name="Team not assigned" projects={data.unassigned} />}
           </ul>
           {!data.teams.length && !data.unassigned.length && <div className="text-muted">No teams are listed for this holiday.</div>}
           {isAdmin && data.unassigned.length > 0 && (

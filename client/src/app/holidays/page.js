@@ -229,7 +229,7 @@ export default function HolidaysPage() {
               <th>Holiday</th>
               {isStaff && <th>Leave Type</th>}
               <th>Teams on Holiday</th>
-              <th className="text-center" style={{ width: 70 }} title="Teams and projects">#</th>
+              <th className="text-center" style={{ width: 70 }} title="Teams and jobs">#</th>
               {isAdmin && <th>Actions</th>}
             </tr>
           </thead>
@@ -254,7 +254,7 @@ export default function HolidaysPage() {
                       : h.teams?.join(", ")}
                   </td>
                   <td className="text-center">
-                    <button type="button" className="btn btn-sm btn-outline-secondary" title="Teams and projects on this day" aria-label={`Teams and projects on ${h.name}`} onClick={() => setInfoTarget(h)}>
+                    <button type="button" className="btn btn-sm btn-outline-secondary" title="Teams on holiday and their jobs" aria-label={`Teams and jobs for ${h.name}`} onClick={() => setInfoTarget(h)}>
                       <i className="bi bi-eye" />
                     </button>
                   </td>

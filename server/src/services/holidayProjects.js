@@ -1,6 +1,6 @@
 /**
  * The Holiday Calendar's info button (GET /holidays/:id/projects): the teams on a holiday, each with
- * the projects that have a submission due that day. A submission belongs to the team of its team lead
+ * the projects (jobs) that have a submission due on or after that day. A submission belongs to the team of its team lead
  * (Record.team), or when the lead isn't linked to one, of whoever created it; users are linked to a
  * department / zonal team on the Users page.
  */
@@ -23,17 +23,15 @@ async function teamFinder(teams) {
     (linked.find((u) => teamMatch(lower(team), u.name)) || linked.find((u) => u.name === lower(createdBy)))?.team || null;
 }
 
-/** Projects by name with how many of `rows` ({ project }) each has. */
-function countProjects(rows) {
-  const counts = new Map();
-  for (const { project } of rows) if (project) counts.set(project, (counts.get(project) || 0) + 1);
-  return [...counts].map(([name, submissions]) => ({ name, submissions })).sort((a, b) => a.name.localeCompare(b.name));
+/** The project names of `rows` ({ project }), each once, sorted. */
+function projectNames(rows) {
+  return [...new Set(rows.map((r) => r.project).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 }
 
 /**
  * `holidays`: the holiday, plus for a client the others shown as the same row (same date and name).
- * `rows`: the submissions due that day this user may see, as { project, team, createdBy }.
- * Returns { teams: [{ name, department, projects }], unassigned: projects }. Projects of a team that isn't on this
+ * `rows`: the submissions due on or after that day this user may see, as { project, team, createdBy }.
+ * Returns { teams: [{ name, department, projects }], unassigned: projects }, projects being names. Projects of a team that isn't on this
  * holiday are left out; `unassigned` are those whose team isn't known. `forClient`: only zonal teams are
  * named and departments stay hidden, so a department without a zonal team counts as unassigned.
  */
@@ -50,21 +48,21 @@ async function projectsByTeam(holidays, rows, forClient) {
     else if (!team || off.includes(team)) unassigned.push(row);
   }
   return {
-    teams: [...byTeam].map(([t, list]) => ({ name: t.name, department: forClient ? "" : t.department, projects: countProjects(list) })),
-    unassigned: countProjects(unassigned),
+    teams: [...byTeam].map(([t, list]) => ({ name: t.name, department: forClient ? "" : t.department, projects: projectNames(list) })),
+    unassigned: projectNames(unassigned),
   };
 }
 
-/** The submissions due on `date` ("YYYY-MM-DD") that belong to this client. */
-async function clientRowsDue(clientName, date) {
+/** The submissions due on or after `date` ("YYYY-MM-DD") that belong to this client. */
+async function clientRowsDueFrom(clientName, date) {
   const { submissions } = await loadClientData(clientName);
-  return submissions.filter((r) => r.dueDate && statusEngine.fmtDateOnlyISO(r.dueDate) === date);
+  return submissions.filter((r) => statusEngine.fmtDateOnlyISO(r.dueDate) >= date);
 }
 
-/** The submissions due on `date` that this staff user may see (same rules as the Records page). */
-async function staffRowsDue({ username, role }, date) {
+/** The submissions due on or after `date` that this staff user may see (same rules as the Records page). */
+async function staffRowsDueFrom({ username, role }, date) {
   const records = await loadRecords(username, role, null, { includeAllCompleted: true });
-  return records.filter((r) => r.due_date_raw === date).map((r) => ({ project: r.project, team: r.team, createdBy: r.created_by }));
+  return records.filter((r) => r.due_date_raw >= date).map((r) => ({ project: r.project, team: r.team, createdBy: r.created_by }));
 }
 
 /**
@@ -82,4 +80,4 @@ async function holidaysForTeam(team, dates) {
     .map((h) => ({ date: h.date, name: h.name, type: h.type || "General Holiday" }));
 }
 
-module.exports = { holidaysForTeam, projectsByTeam, clientRowsDue, staffRowsDue };
+module.exports = { holidaysForTeam, projectsByTeam, clientRowsDueFrom, staffRowsDueFrom };
