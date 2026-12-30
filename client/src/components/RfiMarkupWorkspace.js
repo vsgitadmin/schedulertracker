@@ -240,8 +240,8 @@ export default function RfiMarkupWorkspace({ open, onClose, rfi, record = rfi, k
   const clientBase = record && isClient ? CLIENT_RFI_MARKUP.apiPath(record) : base;
   /** Whether this user may move, resize or remove a placed image or text note: staff any, a client only its own. */
   const canMoveImage = (im) => !!im && (canEdit || (isClient && !!im.by_client));
-  /** Only the client who added a text note changes its words; staff can still move or remove it. */
-  const canEditNoteText = (im) => isTextNote(im) && isClient && !!im.by_client;
+  /** A text note's words: staff change staff notes, a client its own. Staff can still move or remove a client's note. */
+  const canEditNoteText = (im) => isTextNote(im) && (im.by_client ? isClient : canEdit);
   /** The Style panel: staff, and a client too — it restyles marks, saved via …/client-marks. */
   const canStyle = canEdit || isClient;
   /** Move / Draw box / Select text: a client draws its own boxes too (saved via …/client-marks). */
@@ -1479,9 +1479,9 @@ export default function RfiMarkupWorkspace({ open, onClose, rfi, record = rfi, k
     return { added_by: user?.username || "", added_at: new Date().toISOString() };
   }
 
-  /** Client: adds an empty text note in the middle of the visible part of the page and starts typing in it. */
+  /** Adds an empty text note in the middle of the visible part of the page and starts typing in it. */
   function addTextNote() {
-    if (!pdf || !pageSize.width) return;
+    if (!(canEdit || isClient) || !pdf || !pageSize.width) return;
     const { width: pw, height: ph } = pageSize;
     const w = Math.min(pw * 0.9, Math.max(160, pw * 0.25));
     const h = Math.max(MIN_IMAGE_PX, (NOTE_DEFAULT_FONT * pw) / 1000 * 2.2);
@@ -1498,7 +1498,7 @@ export default function RfiMarkupWorkspace({ open, onClose, rfi, record = rfi, k
       w: w / pw,
       h: h / ph,
       locked: false,
-      by_client: true,
+      by_client: !canEdit,
       question_id: activeQuestionId || "",
       ...addedNow(),
     };
@@ -1948,6 +1948,8 @@ export default function RfiMarkupWorkspace({ open, onClose, rfi, record = rfi, k
     ? "View only — you don't have permission to edit markups."
     : addingLine
     ? "Click where the new leader line should end. Press Esc to cancel."
+    : selectedImage && isTextNote(selectedImage) && !selectedImage.locked
+    ? `Drag the note to move it, or its handles to resize it.${canEditNoteText(selectedImage) ? " Double-click it (or use the pencil) to change the text; A− / A+ change its size." : ""}`
     : selectedImage && !selectedImage.locked
     ? "Drag the image to move it, or its handles to resize (hold Shift on a corner to stretch). Lock it to keep it in place and draw marks over it."
     : tool === "pan"
@@ -1955,7 +1957,7 @@ export default function RfiMarkupWorkspace({ open, onClose, rfi, record = rfi, k
     : !activeQ && tool === "text"
     ? kind.textNeedsItem
     : !activeQ
-    ? `${kind.hintPick} Paste (Ctrl+V) or drop an image to place it on the page.`
+    ? `${kind.hintPick} Paste (Ctrl+V) or drop an image, or use Add text, to add to the page.`
     : tool === "box"
     ? kind.hintBox(`${P}${activeQ.num}`)
     : kind.hintText(`${P}${activeQ.num}`);
@@ -2677,7 +2679,7 @@ export default function RfiMarkupWorkspace({ open, onClose, rfi, record = rfi, k
                     </button>
                   </div>
                 )}
-                {isClient && !canEdit && (
+                {canDraw && (
                   <button
                     type="button"
                     className="btn btn-sm btn-outline-danger"
