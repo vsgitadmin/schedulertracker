@@ -54,9 +54,12 @@ async function main() {
     .catch((e) => console.error("[BILLING AMOUNTS] Failed:", e.message));
   startBackupScheduler();
   startFullBackupScheduler();
-  app.listen(env.port, () => {
+  const server = app.listen(env.port, () => {
     console.log(`[SERVER] Schedule Tracker API listening on http://localhost:${env.port}`);
   });
+  // Node drops any request not fully received within 5 minutes, which cuts off uploading a large
+  // backup to restore over a slower connection. Allow an hour (headers keep their own 1-minute limit).
+  server.requestTimeout = 60 * 60 * 1000;
 }
 
 main().catch((e) => {

@@ -66,7 +66,8 @@ function RowsEditor({ label, rows, onChange, placeholder }) {
   );
 }
 
-export default function ChangeOrderApplicationFields({ values, onChange, coNumber, creating = false }) {
+/** `compact`: for the Mark Up sidebar, which has its own heading — no title or footnote, small inputs. */
+export default function ChangeOrderApplicationFields({ values, onChange, coNumber, creating = false, compact = false }) {
   const field = (k, label, placeholder, col = "col-4") => (
     <div className={col}>
       <label className="form-label small fw-bold">
@@ -77,11 +78,13 @@ export default function ChangeOrderApplicationFields({ values, onChange, coNumbe
   );
 
   return (
-    <div className="col-12 co-app-section">
-      <div className="co-app-section-title">
-        <i className="bi bi-file-earmark-pdf" /> Application Details
-      </div>
-      <div className="row g-3">
+    <div className={compact ? "co-app-compact" : "col-12 co-app-section"}>
+      {!compact && (
+        <div className="co-app-section-title">
+          <i className="bi bi-file-earmark-pdf" /> Application Details
+        </div>
+      )}
+      <div className={compact ? "row g-2" : "row g-3"}>
         {/* Customer / Project / Attention / Job # / CC / From aren't shown — they still
             fill from saved details or project defaults (applicationValues) for the PDF. */}
         {field("areas_revised", "Area(s) Revised", "e.g. Area B, C, E & F.", "col-12")}
@@ -107,13 +110,13 @@ export default function ChangeOrderApplicationFields({ values, onChange, coNumbe
           <label className="form-label small fw-bold">
             Detailed Account <span className="co-optional-label">optional</span>
           </label>
-          <textarea className="form-control" rows={4} maxLength={5000} placeholder="Leave blank to use the Description of Changes above" value={values.detailed_account} onChange={(e) => onChange("detailed_account", e.target.value)} />
+          <textarea className="form-control" rows={4} maxLength={5000} placeholder={compact ? "Leave blank to use the Description of Changes" : "Leave blank to use the Description of Changes above"} value={values.detailed_account} onChange={(e) => onChange("detailed_account", e.target.value)} />
         </div>
-        <div className="col-12">
+        {!compact && <div className="col-12">
           <div className="small text-muted">
             <i className="bi bi-info-circle" /> CO #, date, hours, rate and total come from the fields above. If Detailed Account is blank, the Description of Changes is used.{creating && <strong> Download Application also creates Change Order{coNumber ? ` #${coNumber}` : ""}.</strong>}
           </div>
-        </div>
+        </div>}
       </div>
     </div>
   );

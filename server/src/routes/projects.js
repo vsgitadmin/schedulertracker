@@ -17,7 +17,7 @@ const {
   deleteProjectImage,
 } = require("../utils/fileStorage");
 const env = require("../config/env");
-const { loadRecords, belongsTo } = require("../services/recordVisibility");
+const { loadRecords, belongsTo, teamOwner } = require("../services/recordVisibility");
 const { buildWeeklyStatusData, buildWeeklyStatusWorkbook, buildWeeklyStatusPdf } = require("../services/weeklyStatusExport");
 const { filterChangeOrdersForViewer } = require("./changeOrders");
 const { BILLING_STAGES, isChangeOrderSteelType } = require("../utils/billingStages");
@@ -38,6 +38,18 @@ function optionalProjectDetails(b) {
   if (b.client_project_manager_email != null) set.clientProjectManagerEmail = String(b.client_project_manager_email).trim().toLowerCase();
   if (b.po_number != null) set.poNumber = String(b.po_number).trim();
   return set;
+}
+
+/**
+ * `team` from an add/edit body → { team } to $set ({} when not sent), or { error } when it isn't a team lead /
+ * management user. A team already saved (`current`) may stay even if that user is gone. Kept out of
+ * optionalProjectDetails, which non-admins may also use: the team decides who can open the project.
+ */
+async function projectTeam(b, current = "") {
+  if (b.team == null) return {};
+  const team = String(b.team).trim();
+  if (!team || team === current) return { team };
+  return (await getTeamsFromUsers()).includes(team) ? { team } : { error: "Team not found." };
 }
 
 /** An error message when the Client Project Manager email sent isn't a valid address (blank is fine), else null. */
@@ -101,9 +113,11 @@ function billingProgressFrom(completed, upcoming) {
  * need the full org-wide list, not just the caller's own allowed teams.
  * Each `projectDetails` entry's `accessible` flag says whether the caller may
  * open that project's detail page from the Manage Projects page: one of the
- * caller's getAccessUsers is the Team or Created By on any of its submissions,
+ * caller's getAccessUsers is the project's assigned `team`, or the Team or Created By on any of its submissions,
  * or the project is still empty (no submission, Completed Log row, RFI or
  * change order yet), so a newly added project can be opened by everyone.
+ * Its `teams` are the assigned team plus those on its submissions (live or
+ * Completed Log), for that page's Team filter; empty when it has none yet.
  */
 router.get("/", requireAuth, async (req, res) => {
   const { username, role } = viewerOf(req);
@@ -112,12 +126,14 @@ router.get("/", requireAuth, async (req, res) => {
   // Completed Log too — a project whose submissions only survive there
   // (see loadRecords' archivedProject) still belongs to the same team.
   const fields = "project team createdBy";
+  // Everyone else needs every row for the access check; here one row per project + team is enough.
+  const projectTeams = [{ $group: { _id: { project: "$project", team: "$team" } } }, { $replaceRoot: { newRoot: "$_id" } }];
   const [projects, clients, teams, liveRows, archivedRows, rfiProjects, coProjects] = await Promise.all([
     Project.find({}).sort({ name: 1 }).lean(),
     Client.find({}).sort({ name: 1 }).lean(),
     getTeamsFromUsers(),
-    accessAll ? [] : Record.find({}).select(fields).lean(),
-    accessAll ? [] : CompletedLog.find({}).select(fields).lean(),
+    accessAll ? Record.aggregate(projectTeams) : Record.find({}).select(fields).lean(),
+    accessAll ? CompletedLog.aggregate(projectTeams) : CompletedLog.find({}).select(fields).lean(),
     accessAll ? [] : Rfi.distinct("project"),
     accessAll ? [] : ChangeOrder.distinct("project"),
   ]);
@@ -127,6 +143,15 @@ router.get("/", requireAuth, async (req, res) => {
   );
   // Projects with any data at all; the rest are empty and open to every user.
   const usedSet = new Set([...liveRows, ...archivedRows].map((r) => r.project).concat(rfiProjects, coProjects));
+  const assignedToCaller = (p) => !!p.team && accessLower.includes(p.team.toLowerCase());
+  const teamsByProject = new Map(projects.filter((p) => p.team).map((p) => [p.name, new Set([p.team])])); // project name → Set of teams
+  const ownerOf = new Map(); // stored team value → team, so each is only worked out once
+  for (const r of [...liveRows, ...archivedRows]) {
+    if (!r.team) continue;
+    if (!ownerOf.has(r.team)) ownerOf.set(r.team, teamOwner(r.team, teams));
+    if (!teamsByProject.has(r.project)) teamsByProject.set(r.project, new Set());
+    if (ownerOf.get(r.team)) teamsByProject.get(r.project).add(ownerOf.get(r.team));
+  }
   res.json({
     projects: projects.map((p) => p.name),
     clients: clients.map((c) => c.name),
@@ -137,7 +162,9 @@ router.get("/", requireAuth, async (req, res) => {
       client_project_manager: p.clientProjectManager || "",
       client_project_manager_email: p.clientProjectManagerEmail || "",
       po_number: p.poNumber || "",
-      accessible: accessAll || ownSet.has(p.name) || !usedSet.has(p.name),
+      team: p.team || "",
+      teams: [...(teamsByProject.get(p.name) || [])].sort((a, b) => a.localeCompare(b)),
+      accessible: accessAll || assignedToCaller(p) || ownSet.has(p.name) || !usedSet.has(p.name),
       job_status: p.jobStatus || "active",
       job_status_reason: p.jobStatusReason || "",
       completed: !!p.completed,
@@ -152,7 +179,9 @@ router.get("/", requireAuth, async (req, res) => {
  * One row per project, grouped by client; a client with no projects still
  * gets a row (blank project) so the export lists every client, and projects
  * whose client is blank or deleted land under "Unassigned" at the end —
- * mirroring the page's grouped view. Registered before /:name so "export"
+ * mirroring the page's grouped view. The columns are the Add/Edit Project
+ * fields, in the order Bulk Upload's Clients & Projects reads them
+ * (services/csvBulkUpload.js) — keep the two in step. Registered before /:name so "export"
  * isn't read as a project name.
  */
 router.get("/export", requireRole("admin", "management"), async (req, res) => {
@@ -164,7 +193,8 @@ router.get("/export", requireRole("admin", "management"), async (req, res) => {
 
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet("Projects & Clients");
-  ws.addRow(["Client", "Project", "PO Number"]);
+  ws.addRow(["Client", "Project", "Team", "Job Number", "Client Project Manager", "Client Project Manager Email", "PO Number"]);
+  const projectCells = (p) => [p.name, p.team || "", p.jobNumber || "", p.clientProjectManager || "", p.clientProjectManagerEmail || "", p.poNumber || ""];
   ws.getRow(1).eachCell((cell) => {
     cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1E3A8A" } };
     cell.font = { color: { argb: "FFFFFFFF" }, bold: true };
@@ -174,11 +204,11 @@ router.get("/export", requireRole("admin", "management"), async (req, res) => {
 
   for (const c of clients) {
     const own = projects.filter((p) => p.client === c.name);
-    if (!own.length) ws.addRow([c.name, "", ""]);
-    for (const p of own) ws.addRow([c.name, p.name, p.poNumber || ""]);
+    if (!own.length) ws.addRow([c.name]);
+    for (const p of own) ws.addRow([c.name, ...projectCells(p)]);
   }
   for (const p of projects.filter((p) => !p.client || !clientNames.has(p.client))) {
-    ws.addRow(["Unassigned", p.name, p.poNumber || ""]);
+    ws.addRow(["Unassigned", ...projectCells(p)]);
   }
 
   ws.columns.forEach((col) => {
@@ -188,7 +218,7 @@ router.get("/export", requireRole("admin", "management"), async (req, res) => {
     });
     col.width = Math.min(Math.max(maxLen + 2, 14), 60);
   });
-  ws.autoFilter = { from: "A1", to: "C1" };
+  ws.autoFilter = { from: "A1", to: "G1" };
 
   writeLog("EXPORT-PROJECTS", `Exported ${projects.length} projects, ${clients.length} clients`, req.session.username);
 
@@ -495,8 +525,10 @@ router.post("/", requireRole("admin", "management", "team_lead"), async (req, re
         if (!(await Client.exists({ name: clientName }))) {
           return res.status(400).json({ ok: false, error: "Client not found." });
         }
-        await Project.updateOne({ name }, { $set: { name, client: clientName, ...optionalProjectDetails(b) } }, { upsert: true });
-        writeLog("ADD-PROJECT", `'${name}' (client: '${clientName}')`, user);
+        const team = await projectTeam(b);
+        if (team.error) return res.status(400).json({ ok: false, error: team.error });
+        await Project.updateOne({ name }, { $set: { name, client: clientName, ...team, ...optionalProjectDetails(b) } }, { upsert: true });
+        writeLog("ADD-PROJECT", `'${name}' (client: '${clientName}'${team.team ? `, team: '${team.team}'` : ""})`, user);
         return res.json({ ok: true, message: `Project '${name}' added under '${clientName}'.` });
       }
       case "edit": {
@@ -510,10 +542,13 @@ router.post("/", requireRole("admin", "management", "team_lead"), async (req, re
             return res.status(400).json({ ok: false, error: "Client not found." });
           }
         }
+        const currentTeam = (await Project.findOne({ name: oldName }).select("team").lean())?.team || "";
+        const team = await projectTeam(b, currentTeam);
+        if (team.error) return res.status(400).json({ ok: false, error: team.error });
         const counts = await renameProject(oldName, newName, clientName);
-        const details = optionalProjectDetails(b);
+        const details = { ...team, ...optionalProjectDetails(b) };
         if (Object.keys(details).length) await Project.updateOne({ name: newName }, { $set: details });
-        writeLog("EDIT-PROJECT", `'${oldName}'→'${newName}'${clientName !== undefined ? ` (client: '${clientName}')` : ""} ${formatCounts(counts)}`, user, newName);
+        writeLog("EDIT-PROJECT", `'${oldName}'→'${newName}'${clientName !== undefined ? ` (client: '${clientName}')` : ""}${team.team !== undefined && team.team !== currentTeam ? ` (team: '${currentTeam}'→'${team.team}')` : ""} ${formatCounts(counts)}`, user, newName);
         return res.json({ ok: true, message: "Project updated." });
       }
       case "delete": {

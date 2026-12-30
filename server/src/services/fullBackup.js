@@ -18,6 +18,7 @@
 const fs = require("fs");
 const path = require("path");
 const { Readable } = require("stream");
+const { pipeline } = require("stream/promises");
 const cron = require("node-cron");
 const archiver = require("archiver");
 const unzipper = require("unzipper");
@@ -75,6 +76,7 @@ async function buildArchive(filepath, { trigger, by }) {
   const backupRoot = path.resolve(env.backupDir);
   if (fs.existsSync(env.uploadDir)) {
     for (const entry of fs.readdirSync(env.uploadDir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".restore_")) continue; // left by an interrupted restore
       const full = path.resolve(env.uploadDir, entry.name);
       if (full === backupRoot || backupRoot.startsWith(full + path.sep)) continue; // never zip backups into backups
       if (entry.isDirectory()) archive.directory(full, `files/${entry.name}`);
@@ -228,43 +230,84 @@ async function restoreCollections(collections) {
   }
 }
 
-/**
- * Swaps the upload folder's contents for the backup's: extract into a staging
- * folder first, then move current items aside, move staged ones in, and only
- * then delete the old ones. The backups folder itself is never touched.
- */
-async function restoreFiles(files) {
-  const uploadDir = path.resolve(env.uploadDir);
-  const backupRoot = path.resolve(env.backupDir);
-  const staging = path.join(uploadDir, `.restore_staging_${Date.now()}`);
-  const old = path.join(uploadDir, `.restore_old_${Date.now()}`);
-  fs.mkdirSync(staging, { recursive: true });
+const LOCK_CODES = new Set(["EPERM", "EBUSY", "EACCES", "ENOTEMPTY"]);
 
+/** Renames a file/folder. On Windows this fails while anything (antivirus, indexing, an editor, a
+ * download) has a file inside open, usually for a moment — so keep trying for about 15 seconds. */
+async function renameWithRetry(from, to) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fs.promises.rename(from, to);
+    } catch (e) {
+      if (!LOCK_CODES.has(e.code) || attempt >= 12) throw e;
+      await new Promise((r) => setTimeout(r, Math.min(attempt * 250, 1500)));
+    }
+  }
+}
+
+const removeDir = (dir) => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+
+/** Extracts the backup's files next to the live ones, touching nothing else. Returns the staging folder. */
+async function stageFiles(files) {
+  const staging = path.join(path.resolve(env.uploadDir), `.restore_staging_${Date.now()}`);
   try {
+    await fs.promises.mkdir(staging, { recursive: true });
     for (const { rel, entry } of files) {
       const dest = path.join(staging, rel);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      await new Promise((resolve, reject) => {
-        entry.stream().pipe(fs.createWriteStream(dest)).on("finish", resolve).on("error", reject);
-      });
+      await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+      await pipeline(entry.stream(), fs.createWriteStream(dest)); // resolves once the file is closed; rejects on a bad entry or full disk
     }
+    return staging;
+  } catch (e) {
+    await removeDir(staging).catch(() => {});
+    throw e;
+  }
+}
 
-    const isProtected = (full) => full === backupRoot || backupRoot.startsWith(full + path.sep) || full === staging || full === old;
-    fs.mkdirSync(old, { recursive: true });
-    for (const name of fs.readdirSync(uploadDir)) {
-      const full = path.join(uploadDir, name);
-      if (isProtected(full) || name.startsWith(".restore_")) continue;
-      fs.renameSync(full, path.join(old, name));
+/**
+ * Swaps the upload folder's contents for the staged ones: move current items aside, put the
+ * staged ones in, and delete the old ones only once all are in place. If a step fails, the
+ * current items are put back; any that can't be stay in the .restore_old_ folder, which is then
+ * named in the error. The backups folder itself is never touched.
+ */
+async function swapInFiles(staging) {
+  const uploadDir = path.resolve(env.uploadDir);
+  const backupRoot = path.resolve(env.backupDir);
+  const old = path.join(uploadDir, `.restore_old_${Date.now()}`);
+  const isProtected = (full) => full === backupRoot || backupRoot.startsWith(full + path.sep);
+  const setAside = [];
+  const placed = [];
+  try {
+    await fs.promises.mkdir(old, { recursive: true });
+    for (const name of await fs.promises.readdir(uploadDir)) {
+      if (isProtected(path.join(uploadDir, name)) || name.startsWith(".restore_")) continue;
+      await renameWithRetry(path.join(uploadDir, name), path.join(old, name));
+      setAside.push(name);
     }
-    for (const name of fs.readdirSync(staging)) {
+    for (const name of await fs.promises.readdir(staging)) {
+      const from = path.join(staging, name);
       const target = path.join(uploadDir, name);
       if (isProtected(target)) continue;
-      fs.renameSync(path.join(staging, name), target);
+      placed.push(name);
+      try {
+        await renameWithRetry(from, target);
+      } catch (e) {
+        if (!LOCK_CODES.has(e.code)) throw e;
+        await fs.promises.cp(from, target, { recursive: true }); // still locked: a copy works where a move doesn't
+      }
     }
-  } finally {
-    fs.rmSync(staging, { recursive: true, force: true });
-    fs.rmSync(old, { recursive: true, force: true });
+  } catch (e) {
+    const stuck = [];
+    for (const name of placed) await removeDir(path.join(uploadDir, name)).catch(() => {});
+    for (const name of setAside) {
+      await renameWithRetry(path.join(old, name), path.join(uploadDir, name)).catch(() => stuck.push(name));
+    }
+    if (stuck.length) e.message += ` — the previous ${stuck.join(", ")} files are kept in ${old}`;
+    else await removeDir(old).catch(() => {});
+    throw e;
   }
+  // Everything is in place: leftovers here are only clutter, not a failed restore.
+  await removeDir(old).catch((e) => console.warn("[FULL BACKUP] could not remove", old, e.message));
   // The app expects these to exist even if the backup had them empty (zip drops empty dirs).
   fs.mkdirSync(HOLD_IMAGES_DIR, { recursive: true });
   fs.mkdirSync(PROJECT_IMAGES_DIR, { recursive: true });
@@ -283,18 +326,45 @@ function restoreFullBackup(zipPath, { by, source }) {
   return withLock("restore", async () => {
     const { manifest, collections, files } = await readArchive(zipPath);
     const safety = await writeBackup({ trigger: "pre-restore", by });
+    let staging;
+    try {
+      staging = await stageFiles(files); // the slow part, before anything is changed
+    } catch (e) {
+      console.error("[FULL BACKUP] Restore failed while extracting:", e);
+      throw new BackupError(`Couldn't extract the backup's files (${e.message}). Nothing was changed.`, 500);
+    }
     try {
       await restoreCollections(collections);
-      await restoreFiles(files);
+      await swapInFiles(staging);
     } catch (e) {
       console.error("[FULL BACKUP] Restore failed:", e);
       throw new BackupError(`Restore failed part-way (${e.message}). Restore "${safety.name}" to get back to the state before this attempt.`, 500);
+    } finally {
+      await removeDir(staging).catch((e) => console.warn("[FULL BACKUP] could not remove", staging, e.message));
     }
     console.log(`[FULL BACKUP] Restored ${source} (taken ${manifest.createdAt}) by ${by}`);
     writeLog("FULL RESTORE", `${source} (backup taken ${manifest.createdAt}); pre-restore copy: ${safety.name}`, by);
     pruneOldBackups();
     return { restoredFrom: source, backupCreatedAt: manifest.createdAt, safetyBackup: safety.name };
   });
+}
+
+/** Permanently removes one stored archive. Refused mid-job: a restore may be reading that very file. */
+function deleteFullBackup(name, { by }) {
+  if (running) throw new BackupError(`A ${running.kind} is in progress — try again once it finishes.`, 409);
+  const p = resolveFullBackup(name);
+  if (!p) throw new BackupError("Backup not found", 404);
+  try {
+    fs.unlinkSync(p);
+  } catch (e) {
+    if (e.code === "ENOENT") throw new BackupError("Backup not found", 404);
+    if (e.code === "EBUSY" || e.code === "EPERM") {
+      throw new BackupError("That backup could not be deleted — it may be in use (e.g. downloading). Try again shortly.", 409);
+    }
+    throw e;
+  }
+  console.log(`[FULL BACKUP] Deleted ${name} by ${by}`);
+  writeLog("FULL BACKUP DELETED", name, by);
 }
 
 function startFullBackupScheduler() {
@@ -310,6 +380,7 @@ module.exports = {
   restoreFullBackup,
   listFullBackups,
   resolveFullBackup,
+  deleteFullBackup,
   startFullBackupScheduler,
   currentJob: () => running?.kind || null,
 };

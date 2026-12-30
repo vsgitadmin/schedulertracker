@@ -155,6 +155,7 @@ export const CHANGE_ORDER_MARKUP = {
   addedIdKey: "point_id",
   hasResponses: false,
   canEditItems: true,
+  hasDetailsEdit: true, // CO #, date, change, notes, hours, rate and links editable in the sidebar (PUT {apiPath}/details), and the Application Details (POST {apiPath}/application)
   title: coTitle,
   pill: () => "Change Order",
   subtitle: "Connect each point to where it applies on the drawings",

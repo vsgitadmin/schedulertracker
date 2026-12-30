@@ -8,8 +8,8 @@ import { downloadChangeOrderPdf } from "../lib/changeOrderPdf";
 import { fmtDateLong } from "../lib/projectLifecycle";
 import ChangeOrderApplicationFields, { applicationValues, cleanApplication } from "./ChangeOrderApplicationFields";
 
-const CHANGE_TYPES = ["Revision", "Re-approval", "Scope Addition", "Scope Reduction", "Design Change", "Material Substitution", "Timeline Extension", "Budget Adjustment", "Client Request", "RFI Response", "Drawing Update", "Specification Change", "Site Condition"];
-const CURRENCIES = ["USD", "EUR", "GBP", "INR", "CAD", "AUD"];
+export const CHANGE_TYPES = ["Revision", "Re-approval", "Scope Addition", "Scope Reduction", "Design Change", "Material Substitution", "Timeline Extension", "Budget Adjustment", "Client Request", "RFI Response", "Drawing Update", "Specification Change", "Site Condition"];
+export const CURRENCIES = ["USD", "EUR", "GBP", "INR", "CAD", "AUD"];
 
 function todayISO() {
   const d = new Date();
@@ -46,6 +46,10 @@ const EMPTY_FORM = { co_number: "", team: "", date: todayISO(), change_type: "",
  * list whenever it hasn't been edited here, so points added in the workspace
  * show up; unsaved edits here are saved (PUT …/points) before Mark Up opens.
  *
+ * `savedDetails`: the fields last saved from the workspace's Details sections (form-shaped,
+ * changed ones only) — copied into this form so Save Changes doesn't put the old values back.
+ * For Application Details: { application, applicationKeys } (all of it + which fields changed).
+ *
  * When creating, Mark Up (given `onCreateAndMarkup`) first creates the CO from
  * the form — like Download Application does — then the parent switches this
  * modal to editing the new CO and opens its workspace.
@@ -69,6 +73,7 @@ export default function CreateChangeOrderModal({
   onMarkup,
   markupDocCount = 0,
   livePoints,
+  savedDetails = null,
   onCreateAndMarkup,
   readOnly = false,
   readOnlyExtra = null,
@@ -126,6 +131,16 @@ export default function CreateChangeOrderModal({
     setForm((f) => ({ ...f, points: livePoints.map((pt) => ({ id: pt.id, text: pt.text })) }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, isEdit, livePointsKey, pointsDirty]);
+
+  // Details saved in the Mark Up workspace while this form is open underneath it.
+  useEffect(() => {
+    if (!open || !isEdit || !savedDetails) return;
+    const { applicationKeys = [], ...fields } = savedDetails;
+    setForm((f) => ({ ...f, ...fields }));
+    // Unsaved edits here to the same application fields give way to what was just saved.
+    setAppEdits((edits) => Object.fromEntries(Object.entries(edits).filter(([k]) => !applicationKeys.includes(k))));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedDetails]);
 
   useEffect(() => {
     function onDocClick(e) {

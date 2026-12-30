@@ -12,6 +12,8 @@ const { normalizePct } = require("../utils/percentage");
 const { recomputeAmounts } = require("./billingAmounts");
 const { syncCompletedLogByIds } = require("./completedLogArchiver");
 const { stageCapError, replaceSubmission, billedStage } = require("./stageCap");
+const { getTeamsFromUsers } = require("./userHelpers");
+const { EMAIL_RE } = require("./rfiEmail");
 
 function splitCsvList(s) {
   return String(s || "")
@@ -59,6 +61,7 @@ function parseFlexibleDateTime(s) {
 
 function parseCsv(buffer) {
   return parse(buffer, {
+    bom: true, // Excel's "CSV UTF-8" starts with one
     columns: false,
     skip_empty_lines: true,
     relax_column_count: true,
@@ -79,11 +82,19 @@ const HANDLERS = {
   // Project.client — one row per project, so a client with several
   // projects needs one row per project repeating the client name. Re-run
   // safe: a project's client link is overwritten to whatever this upload
-  // says, since that's the whole point of this collection.
+  // says, since that's the whole point of this collection. The rest are the
+  // Add/Edit Project details, all optional: a blank (or missing) cell keeps
+  // what the project has. Same columns as Export Projects (routes/projects.js),
+  // so its file can be saved as CSV and uploaded back, header row included.
   clients_projects: async (rows) => {
     let inserted = 0, updated = 0, skipped = 0;
     const errors = [];
     let projectsLinked = 0;
+    const cell = (row, i) => String(row[i] ?? "").trim();
+    if (rows.length && cell(rows[0], 0).toLowerCase() === "client" && cell(rows[0], 1).toLowerCase() === "project") rows = rows.slice(1);
+    const teams = new Map((await getTeamsFromUsers()).map((t) => [t.toLowerCase(), t]));
+    // The export lists projects without a client under "Unassigned" — not a client to create.
+    const unassignedIsClient = !!(await Client.exists({ name: "Unassigned" }));
     for (const row of rows) {
       const client = (row[0] || "").trim();
       const project = (row[1] || "").trim();
@@ -91,12 +102,38 @@ const HANDLERS = {
         skipped++;
         continue;
       }
+      const details = {};
+      if (project) {
+        const team = cell(row, 2);
+        const email = cell(row, 5).toLowerCase();
+        if (team) {
+          if (teams.has(team.toLowerCase())) details.team = teams.get(team.toLowerCase());
+          else errors.push(`${client} / ${project}: team '${team}' not saved — it must be a team lead or management username.`);
+        }
+        if (cell(row, 3)) details.jobNumber = cell(row, 3);
+        if (cell(row, 4)) details.clientProjectManager = cell(row, 4);
+        if (email) {
+          if (EMAIL_RE.test(email)) details.clientProjectManagerEmail = email;
+          else errors.push(`${client} / ${project}: email '${email}' not saved — it isn't a valid address.`);
+        }
+        if (cell(row, 6)) details.poNumber = cell(row, 6);
+      }
       try {
+        if (client === "Unassigned" && !unassignedIsClient) {
+          if (!project) {
+            skipped++;
+            continue;
+          }
+          const result = await Project.updateOne({ name: project }, { name: project, ...details }, { upsert: true });
+          if (result.upsertedCount) inserted++;
+          else updated++;
+          continue;
+        }
         const clientResult = await Client.updateOne({ name: client }, { name: client }, { upsert: true });
         if (clientResult.upsertedCount) inserted++;
         else updated++;
         if (project) {
-          await Project.updateOne({ name: project }, { name: project, client }, { upsert: true });
+          await Project.updateOne({ name: project }, { name: project, client, ...details }, { upsert: true });
           projectsLinked++;
         }
       } catch (e) {
@@ -398,7 +435,7 @@ const COLLECTIONS = [
   { key: "teams", label: "Teams", columns: "name" },
   { key: "projects", label: "Projects", columns: "name" },
   { key: "clients", label: "Clients", columns: "name" },
-  { key: "clients_projects", label: "Clients & Projects (creates/links both)", columns: "client, project" },
+  { key: "clients_projects", label: "Clients & Projects (creates/links both)", columns: "client, project, team, job_number, client_project_manager, client_project_manager_email, po_number" },
   { key: "users", label: "Users", columns: "username, password, role, allowed_teams, cross_team, linked_tls, default_tl, birthday, client (client role only)" },
   { key: "records", label: "Records", columns: "id, project, submission_name, client, submission_type, team, sub_date, due_date, remarks, status, created_at, completed_at, created_by, qaqc, back_comment, further_comment, percentage, billable, invoice_released" },
   { key: "hold_data", label: "Hold Data (merges into Records)", columns: "record_id, hold_text, image_filename, hold_user, hold_ts" },
@@ -425,8 +462,8 @@ const SAMPLES = {
   projects: [["2516 City Of Tampa"], ["2546 Johns Hopkins All Children's Hospital"]],
   clients: [["Morrow Steel"], ["Acme Fabrication"]],
   clients_projects: [
-    ["Morrow Steel", "2516 City Of Tampa"],
-    ["Morrow Steel", "2546 Johns Hopkins All Children's Hospital"],
+    ["Morrow Steel", "2516 City Of Tampa", "Dhanil Kumar", "2516", "John Smith", "john@client.com", "PO-12345"],
+    ["Morrow Steel", "2546 Johns Hopkins All Children's Hospital", "", "2546", "", "", ""],
     ["Acme Fabrication", "3010 Riverside Tower"],
   ],
   users: [["jdoe", "changeme", "team_lead", "Team Alpha,Team Bravo", "false", "", "", "1990-05-12", ""]],

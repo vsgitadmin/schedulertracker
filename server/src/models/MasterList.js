@@ -15,6 +15,10 @@ const Team = mongoose.model("Team", new mongoose.Schema(nameSchema, { timestamps
 const projectSchema = new mongoose.Schema({
   ...nameSchema,
   client: { type: String, default: "", trim: true },
+  // The team (a team lead / management username) the project is assigned to, optional. Set by an admin
+  // in the Add/Edit Project modal; gives that team access to the project's detail page even before it
+  // has submissions there (GET /api/projects `accessible`). Submissions keep their own `team`.
+  team: { type: String, default: "", trim: true },
   // Optional details shown in the Weekly Project Status report's header
   // ("Project #" and "Client Project Manager"). Set from the Add/Edit
   // Project modal, or from the prompt shown before downloading the report.

@@ -19,7 +19,8 @@ function fmtWhen(iso) {
  * and restore. Opened from the navbar's "⋮" menu. The server also takes one
  * automatically every Sunday at 06:00 — see server/src/services/fullBackup.js.
  * Restore asks for the admin's password; the server takes a "pre-restore"
- * backup first, so a restore can be undone by restoring that one.
+ * backup first, so a restore can be undone by restoring that one. Delete also
+ * asks for the password, since a deleted backup can't be recovered.
  */
 export default function BackupModal({ open, onClose }) {
   const toast = useToast();
@@ -31,6 +32,9 @@ export default function BackupModal({ open, onClose }) {
   const [restoreTarget, setRestoreTarget] = useState(null);
   const [password, setPassword] = useState("");
   const [restoring, setRestoring] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState(""); // backup name; "" when the confirm dialog is closed
+  const [deletePassword, setDeletePassword] = useState("");
+  const [deleting, setDeleting] = useState(false);
   const fileInput = useRef(null);
 
   async function load() {
@@ -105,12 +109,33 @@ export default function BackupModal({ open, onClose }) {
       // Every page's data just changed underneath it — reload rather than leave stale state around.
       setTimeout(() => window.location.reload(), 1500);
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Restore failed.");
+      // No answer from the server at all: the upload was cut off, or the reply was lost.
+      toast.error(err instanceof ApiError ? err.message : "Lost connection to the server during the restore. Reload the page and check your data and this list before trying again.");
       setRestoring(false);
     }
   }
 
-  const busy = creating || restoring;
+  function openDelete(name) {
+    setDeletePassword("");
+    setDeleteTarget(name);
+  }
+
+  async function confirmDelete(e) {
+    e.preventDefault();
+    setDeleting(true);
+    try {
+      await api.delete(`/backups/${encodeURIComponent(deleteTarget)}`, { password: deletePassword });
+      toast.success(`Backup deleted: ${deleteTarget}`);
+      setDeleteTarget("");
+      await load();
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "Delete failed.");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  const busy = creating || restoring || deleting;
   const restoreLabel = restoreTarget?.file ? restoreTarget.file.name : restoreTarget?.name;
 
   return (
@@ -119,7 +144,7 @@ export default function BackupModal({ open, onClose }) {
       open={open}
       onClose={onClose}
       title={<><i className="bi bi-database-fill-down" /> Full Backup</>}
-      maxWidth={640}
+      maxWidth={740}
       footer={
         <>
           <button type="button" className="btn btn-secondary" onClick={onClose}>Close</button>
@@ -169,6 +194,9 @@ export default function BackupModal({ open, onClose }) {
                   <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => openRestore({ name: b.name })} disabled={busy}>
                     <i className="bi bi-arrow-counterclockwise" /> Restore
                   </button>
+                  <button type="button" className="btn btn-sm btn-danger ms-1" onClick={() => openDelete(b.name)} disabled={busy || downloading === b.name}>
+                    <i className="bi bi-trash" /> Delete
+                  </button>
                 </td>
               </tr>
             ))}
@@ -212,6 +240,42 @@ export default function BackupModal({ open, onClose }) {
           onChange={(e) => setPassword(e.target.value)}
           autoFocus
           disabled={restoring}
+        />
+      </form>
+    </Modal>
+
+    <Modal
+      open={!!deleteTarget}
+      onClose={() => !deleting && setDeleteTarget("")}
+      title={<><i className="bi bi-trash-fill" /> Delete Backup</>}
+      theme="danger"
+      maxWidth={520}
+      aboveModals
+      footer={
+        <>
+          <button type="button" className="btn btn-secondary" onClick={() => setDeleteTarget("")} disabled={deleting}>Cancel</button>
+          <button type="submit" form="backup-delete-form" className="btn btn-danger" disabled={deleting || !deletePassword}>
+            {deleting
+              ? <><span className="spinner-border spinner-border-sm me-1" /> Deleting…</>
+              : <><i className="bi bi-trash" /> Delete</>}
+          </button>
+        </>
+      }
+    >
+      <form id="backup-delete-form" onSubmit={confirmDelete}>
+        <p className="mb-2">
+          Permanently delete <strong className="text-break">{deleteTarget}</strong>? This can&apos;t be undone.
+          Your current data is not affected.
+        </p>
+        <label className="form-label" htmlFor="backup-delete-password">Enter your password to confirm</label>
+        <input
+          id="backup-delete-password"
+          type="password"
+          className="form-control"
+          value={deletePassword}
+          onChange={(e) => setDeletePassword(e.target.value)}
+          autoFocus
+          disabled={deleting}
         />
       </form>
     </Modal>

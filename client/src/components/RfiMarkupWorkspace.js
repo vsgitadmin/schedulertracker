@@ -33,6 +33,7 @@ import {
 import { CLIENT_RFI_MARKUP, RFI_MARKUP, rfiPageStampDefaults } from "../lib/markupKinds";
 import { isProfileShape } from "../lib/profileShapes";
 import { imageFileToPdf } from "../lib/imageToPdf";
+import { downloadChangeOrderPdf } from "../lib/changeOrderPdf";
 import { isReviewer } from "../lib/roles";
 import {
   CONNECTION_DESIGN_TYPE,
@@ -42,6 +43,9 @@ import {
   RFI_STATUS_SUGGESTIONS,
   RFI_TYPES,
 } from "./CreateRfiModal";
+import { CHANGE_TYPES, CURRENCIES } from "./CreateChangeOrderModal";
+import SearchableDropdown from "./SearchableDropdown";
+import ChangeOrderApplicationFields, { applicationValues, cleanApplication } from "./ChangeOrderApplicationFields";
 
 /** "2026-11-02" → "Nov 02, 2026" (date-only, no timezone shift). */
 function fmtShortDate(iso) {
@@ -207,10 +211,11 @@ function viewerInnerWidth(el) {
  * has no label), and any mark can have extra leader lines; later marks — e.g. an answer
  * continuing on the next page — get just "Q1". Marks autosave (see
  * server utils/markupRoutes.js). `record` is the RFI/CO row; `rfi` is the
- * older name for it, still accepted. `submissionOptions` (RFIs): the project's
- * submissions, offered for linking in the sidebar's Details section.
+ * older name for it, still accepted. `submissionOptions`: the project's
+ * submissions, offered for linking in the sidebar's Details section. `onDetailsSaved` (COs): called
+ * with the fields just saved there.
  */
-export default function RfiMarkupWorkspace({ open, onClose, rfi, record = rfi, kind = RFI_MARKUP, canEdit, applicationDefaults, submissionOptions = [] }) {
+export default function RfiMarkupWorkspace({ open, onClose, rfi, record = rfi, kind = RFI_MARKUP, canEdit, applicationDefaults, submissionOptions = [], onDetailsSaved }) {
   const toast = useToast();
   const qc = useQueryClient();
   const { user } = useAuth();
@@ -2143,7 +2148,16 @@ export default function RfiMarkupWorkspace({ open, onClose, rfi, record = rfi, k
             {kind.hasStatusNote && !isClient && (
               <RfiStatusNoteField base={base} value={record?.status_note || ""} canEdit={canEdit} queryKey={kind.queryKey} />
             )}
-            {kind.hasDetailsEdit && !isClient && canEdit && record && <RfiDetailsFields base={base} record={record} queryKey={kind.queryKey} submissionOptions={submissionOptions} />}
+            {kind.hasDetailsEdit && !isClient && canEdit && record && (
+              kind.key === "co" ? (
+                <>
+                  <CoDetailsFields key={record.id} base={base} record={record} queryKey={kind.queryKey} submissionOptions={submissionOptions} onSaved={onDetailsSaved} />
+                  <CoApplicationFields key={`app-${record.id}`} base={base} record={record} queryKey={kind.queryKey} defaults={applicationDefaults} onSaved={onDetailsSaved} />
+                </>
+              ) : (
+                <RfiDetailsFields base={base} record={record} queryKey={kind.queryKey} submissionOptions={submissionOptions} />
+              )
+            )}
             {kind.pageStamp && !isClient && canEdit && record && activeDoc && (
               <PageStampSettingsFields
                 key={activeDoc.id}
@@ -3631,6 +3645,211 @@ function RfiDetailsFields({ base, record, queryKey, submissionOptions }) {
         </button>
         <button type="button" className="btn btn-sm btn-primary" onClick={save} disabled={!dirty || saving}>
           {saving ? <span className="spinner-border spinner-border-sm" /> : <i className="bi bi-check-lg" />} Save details
+        </button>
+      </div>
+    </details>
+  );
+}
+
+/**
+ * A Change Order's main fields — CO #, Date, Change, Notes, Hours, Currency, Amount per hour — and its
+ * linked submissions, editable in the Mark Up sidebar (same rules as the CO form). Only the changed
+ * fields are sent (PUT {base}/details), and then passed to `onSaved`.
+ */
+function CoDetailsFields({ base, record, queryKey, submissionOptions, onSaved }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const savedLinks = (record.linked_submission_ids || []).join(","); // a string, so an unchanged refetch doesn't reset the form
+  const saved = useMemo(
+    () => ({
+      co_number: record.co_number || "",
+      date: record.date || "",
+      change_type: record.change_type || "",
+      notes: record.notes || "",
+      hours: String(record.hours ?? ""),
+      currency: record.currency || "USD",
+      amount: String(record.amount ?? ""),
+      linked_submission_ids: savedLinks ? savedLinks.split(",") : [],
+    }),
+    [record.co_number, record.date, record.change_type, record.notes, record.hours, record.currency, record.amount, savedLinks]
+  );
+  const [form, setForm] = useState(saved);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => setForm(saved), [saved]); // picks up the saved values after a refetch
+  const changedKeys = Object.keys(saved).filter((k) => String(form[k]).trim() !== String(saved[k]).trim());
+  const dirty = changedKeys.length > 0;
+  const set = (patch) => setForm((f) => ({ ...f, ...patch }));
+  const total = (Number(form.hours) || 0) * (Number(form.amount) || 0) + (Number(record.pe_fee) || 0);
+  // Completed submissions aren't offered (as on the CO form), but ones already linked keep their name.
+  const linkOptions = submissionOptions.filter((s) => saved.linked_submission_ids.includes(String(s.id)) || !String(s.tag || "").startsWith("completed"));
+
+  async function save() {
+    if (!dirty || saving) return;
+    if (!form.co_number.trim() || !form.date || !form.change_type.trim()) {
+      toast.error("CO #, Date and Change are required.");
+      return;
+    }
+    const changes = Object.fromEntries(changedKeys.map((k) => [k, typeof form[k] === "string" ? form[k].trim() : form[k]]));
+    setSaving(true);
+    try {
+      const res = await api.put(`${base}/details`, changes);
+      onSaved?.(changes);
+      await qc.invalidateQueries({ queryKey });
+      toast.success(res?.message || "Change order updated.");
+    } catch (e) {
+      toast.error(`Couldn't update the change order: ${e.message}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <details className="rfi-mk-status rfi-mk-section">
+      <summary className="rfi-mk-status-label">
+        <i className="bi bi-pencil-square" /> # Details {dirty && <span className="rfi-mk-unsaved">unsaved</span>}
+      </summary>
+      <div className="rfi-mk-fields">
+        <label>
+          <span>
+            CO # <span className="text-danger">*</span>
+          </span>
+          <input type="text" className="form-control form-control-sm" placeholder="e.g. 001" value={form.co_number} onChange={(e) => set({ co_number: e.target.value })} />
+        </label>
+        <label>
+          <span>
+            Date <span className="text-danger">*</span>
+          </span>
+          <input type="date" className="form-control form-control-sm" value={form.date} onChange={(e) => set({ date: e.target.value })} />
+        </label>
+        <div className="wide">
+          <label htmlFor="rfi-mk-co-change">
+            <span>
+              Change <span className="text-danger">*</span>
+            </span>
+          </label>
+          <SearchableDropdown
+            id="rfi-mk-co-change"
+            className="form-control form-control-sm"
+            value={form.change_type}
+            onChange={(v) => set({ change_type: v })}
+            options={CHANGE_TYPES}
+            placeholder="Select or type a change type"
+          />
+        </div>
+        <label className="wide">
+          <span>Notes</span>
+          <textarea className="form-control form-control-sm" rows={3} placeholder="Additional details…" value={form.notes} onChange={(e) => set({ notes: e.target.value })} />
+        </label>
+        <label>
+          <span>Hours</span>
+          <input type="number" step="0.1" min="0" className="form-control form-control-sm" placeholder="0.0" value={form.hours} onChange={(e) => set({ hours: e.target.value })} />
+        </label>
+        <label>
+          <span>Currency</span>
+          <select className="form-select form-select-sm" value={form.currency} onChange={(e) => set({ currency: e.target.value })}>
+            {(CURRENCIES.includes(saved.currency) ? CURRENCIES : [...CURRENCIES, saved.currency]).map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          <span>Amount (per hour)</span>
+          <input type="number" step="0.01" min="0" className="form-control form-control-sm" placeholder="0.00" value={form.amount} onChange={(e) => set({ amount: e.target.value })} />
+        </label>
+        <label>
+          <span>Total</span>
+          <input className="form-control form-control-sm" value={`${form.currency} ${total.toFixed(2)}`} title="Hours × rate + PE S&S Calc Fee" disabled readOnly />
+        </label>
+        <RfiLinkedSubmissionsField ids={form.linked_submission_ids} options={linkOptions} onChange={(ids) => set({ linked_submission_ids: ids })} />
+      </div>
+      <div className="rfi-mk-section-actions">
+        <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setForm(saved)} disabled={!dirty || saving}>
+          Undo
+        </button>
+        <button type="button" className="btn btn-sm btn-primary" onClick={save} disabled={!dirty || saving}>
+          {saving ? <span className="spinner-border spinner-border-sm" /> : <i className="bi bi-check-lg" />} Save details
+        </button>
+      </div>
+    </details>
+  );
+}
+
+/**
+ * A Change Order's Application Details (the same fields as on the CO form, printed on the CO application
+ * PDF that also fronts the markup export), editable in the Mark Up sidebar. Saved with
+ * POST {base}/application, then passed to `onSaved` with the keys that changed. Download saves any
+ * changes first, like Download Application on the CO form, and uses the CO's saved main fields.
+ */
+function CoApplicationFields({ base, record, queryKey, defaults, onSaved }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [edits, setEdits] = useState({}); // only what the user has changed, as on the CO form
+  const [saving, setSaving] = useState(false);
+  const source = { saved: record.application, defaults, notes: record.notes };
+  const values = applicationValues({ ...source, edits });
+  const before = cleanApplication(applicationValues(source));
+  const application = cleanApplication(values);
+  const changedKeys = Object.keys(edits).filter((k) => JSON.stringify(application[k]) !== JSON.stringify(before[k]));
+  const dirty = changedKeys.length > 0;
+  const [downloading, setDownloading] = useState(false);
+  const busy = saving || downloading;
+
+  /** → false when saving failed. */
+  async function save() {
+    if (!dirty) return true;
+    setSaving(true);
+    try {
+      await api.post(`${base}/application`, { application });
+      onSaved?.({ application, applicationKeys: changedKeys });
+      await qc.invalidateQueries({ queryKey });
+      setEdits({});
+      toast.success("Application details saved.");
+      return true;
+    } catch (e) {
+      toast.error(`Couldn't save the application details: ${e.message}`);
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function download() {
+    setDownloading(true);
+    try {
+      if (await save()) await downloadChangeOrderPdf(record, application);
+    } catch (e) {
+      console.error("[CO application]", e);
+      toast.error(`Couldn't generate the Change Order PDF: ${e.message}`);
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  return (
+    <details className="rfi-mk-status rfi-mk-section">
+      <summary className="rfi-mk-status-label">
+        <i className="bi bi-file-earmark-pdf" /> Application Details {dirty && <span className="rfi-mk-unsaved">unsaved</span>}
+      </summary>
+      <fieldset disabled={busy}>
+        <ChangeOrderApplicationFields compact values={values} onChange={(key, value) => setEdits((prev) => ({ ...prev, [key]: value }))} />
+      </fieldset>
+      <div className="rfi-mk-section-actions flex-wrap">
+        <button
+          type="button"
+          className="btn btn-sm btn-outline-primary me-auto"
+          onClick={download}
+          disabled={busy}
+          title={dirty ? "Save the application details and download the Change Order PDF" : "Download the Change Order PDF"}
+        >
+          {downloading ? <span className="spinner-border spinner-border-sm" /> : <i className="bi bi-download" />} Download
+        </button>
+        <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setEdits({})} disabled={!dirty || busy}>
+          Undo
+        </button>
+        <button type="button" className="btn btn-sm btn-primary" onClick={save} disabled={!dirty || busy}>
+          {saving && !downloading ? <span className="spinner-border spinner-border-sm" /> : <i className="bi bi-check-lg" />} Save
         </button>
       </div>
     </details>

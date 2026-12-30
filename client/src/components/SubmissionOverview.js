@@ -335,6 +335,7 @@ export default function SubmissionOverview({
   // plus canEditCo's team-lead limits (own CO, not yet approved/released).
   const canMarkupCo = (co) => canEditRfi && canEditCo(co);
   const [markupCoId, setMarkupCoId] = useState(null); // id of the CO opened in the Mark Up workspace, or null
+  const [coSavedDetails, setCoSavedDetails] = useState(null); // fields last saved from the workspace's Details, for the edit modal under it
   const [coModalOpen, setCoModalOpen] = useState(false);
   const [editingCO, setEditingCO] = useState(null); // the CO row being edited, or null (create mode)
   const [deleteTargetCO, setDeleteTargetCO] = useState(null);
@@ -1735,6 +1736,7 @@ export default function SubmissionOverview({
         }
         markupDocCount={editingCoLive?.markup_doc_count || 0}
         livePoints={editingCoLive?.points}
+        savedDetails={coSavedDetails}
         // New CO: Mark Up creates it first (same roles as marking up, see canMarkupCo).
         onCreateAndMarkup={!editingCO && canEditRfi ? (form) => submitChangeOrder(form, { thenMarkup: true }) : undefined}
         // Opened from a Reminders link by someone who can't edit this CO: view only.
@@ -1816,6 +1818,8 @@ export default function SubmissionOverview({
         kind={CHANGE_ORDER_MARKUP}
         canEdit={!!markupCo && canMarkupCo(markupCo)}
         applicationDefaults={coApplicationDefaults}
+        submissionOptions={records}
+        onDetailsSaved={setCoSavedDetails}
       />
 
       {deleteTargetRfi && (

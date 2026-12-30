@@ -1,27 +1,18 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import AppLayout from "../../components/AppLayout";
 import PageHero from "../../components/PageHero";
 import ClientModal from "../../components/ClientModal";
 import ProjectModal from "../../components/ProjectModal";
+import ProjectListTable from "../../components/ProjectListTable";
 import { api, ApiError } from "../../lib/api";
 import { useToast } from "../../lib/ToastContext";
 import { useAuth } from "../../lib/AuthContext";
+import { avatarColor, initials } from "../../lib/avatar";
 
-const AVATAR_COLORS = ["#2563eb", "#7c3aed", "#0f766e", "#c2410c", "#be185d", "#4d7c0f", "#0369a1"];
-
-function avatarColor(name) {
-  let hash = 0;
-  for (const ch of String(name)) hash = (hash * 31 + ch.charCodeAt(0)) & 0xffffffff;
-  return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
-}
-
-function initials(name) {
-  const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
-  if (!parts.length) return "?";
-  return (parts[0][0] + (parts[1]?.[0] || "")).toUpperCase();
-}
+const NO_TEAM = "\u0000none"; // Team filter: projects without any team (can't clash with a team's name)
+const VIEW_KEY = "projectsView"; // localStorage, per user: "cards" (default) or "list"
 
 /**
  * One client's card: a collapsible header (colored initials avatar, name,
@@ -115,6 +106,8 @@ export default function ManageProjectsPage() {
   const [search, setSearch] = useState("");
   const [busy, setBusy] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [team, setTeam] = useState(""); // Team filter: "" (all), a team, or NO_TEAM
+  const [view, setView] = useState("cards");
   const [collapsed, setCollapsed] = useState(() => new Set()); // client names the user has manually collapsed
 
   const [clientModal, setClientModal] = useState(null); // { name } to edit, or {} to add
@@ -124,6 +117,22 @@ export default function ManageProjectsPage() {
 
   const clients = data?.clients || [];
   const projectDetails = data?.projectDetails || [];
+
+  // The chosen view stays until the user switches back, across refreshes and visits (in this browser).
+  const viewKey = user?.username ? `${VIEW_KEY}:${user.username}` : null;
+  useEffect(() => {
+    if (!viewKey) return;
+    try {
+      setView(localStorage.getItem(viewKey) === "list" ? "list" : "cards");
+    } catch {} // storage blocked: the default view
+  }, [viewKey]);
+
+  function changeView(next) {
+    setView(next);
+    try {
+      if (viewKey) localStorage.setItem(viewKey, next);
+    } catch {}
+  }
 
   function invalidate() {
     qc.invalidateQueries({ queryKey: ["projects-master"] });
@@ -148,11 +157,18 @@ export default function ManageProjectsPage() {
   // longer exists (deleted client) falls into a dedicated "Unassigned" card
   // rather than disappearing — only shown when it actually has projects.
   const clientNameSet = new Set(clients);
-  const groups = clients.map((c) => ({ name: c, projects: projectDetails.filter((p) => p.client === c) }));
-  const unassignedProjects = projectDetails.filter((p) => !p.client || !clientNameSet.has(p.client));
+  const teamOptions = [...new Set(projectDetails.flatMap((p) => p.teams || []))].sort((a, b) => a.localeCompare(b));
+  const inTeam = (p) => !team || (team === NO_TEAM ? !p.teams?.length : !!p.teams?.includes(team));
+  // `total` is the client's full project count, whatever the filters show.
+  const groups = clients.map((c) => {
+    const all = projectDetails.filter((p) => p.client === c);
+    return { name: c, total: all.length, projects: all.filter(inTeam) };
+  });
+  const unassignedProjects = projectDetails.filter((p) => (!p.client || !clientNameSet.has(p.client)) && inTeam(p));
 
   const q = search.trim().toLowerCase();
   function groupMatches(groupName, projects) {
+    if (team && !projects.length) return false; // no projects of the chosen team
     if (!q) return true;
     if (groupName.toLowerCase().includes(q)) return true;
     return projects.some((p) => (p.name.toLowerCase().includes(q) || (p.po_number || "").toLowerCase().includes(q)));
@@ -161,10 +177,10 @@ export default function ManageProjectsPage() {
     if (!q || groupName.toLowerCase().includes(q)) return projects;
     return projects.filter((p) => (p.name.toLowerCase().includes(q) || (p.po_number || "").toLowerCase().includes(q)));
   }
-  // A search should always reveal its matches, even inside a card the user
-  // collapsed earlier — collapse state only applies with no active search.
+  // A search (or Team filter) should always reveal its matches, even inside a card the user
+  // collapsed earlier — collapse state only applies with neither active.
   function isOpen(name) {
-    return !!q || !collapsed.has(name);
+    return !!q || !!team || !collapsed.has(name);
   }
 
   const visibleGroups = groups.filter((g) => groupMatches(g.name, g.projects));
@@ -192,15 +208,15 @@ export default function ManageProjectsPage() {
     }
   }
 
-  async function handleSaveProject({ name, client, job_number, client_project_manager, client_project_manager_email, po_number }) {
+  async function handleSaveProject({ name, client, team, job_number, client_project_manager, client_project_manager_email, po_number }) {
     const isEdit = !!projectModal?.initial;
     setBusy(true);
     try {
       if (isEdit) {
-        await api.post("/projects", { action: "edit", old_name: projectModal.initial.name, new_name: name, client_name: client, job_number, client_project_manager, client_project_manager_email, po_number });
+        await api.post("/projects", { action: "edit", old_name: projectModal.initial.name, new_name: name, client_name: client, team, job_number, client_project_manager, client_project_manager_email, po_number });
         toast.success(`Project "${name}" updated.`);
       } else {
-        await api.post("/projects", { action: "add", project_name: name, client_name: client, job_number, client_project_manager, client_project_manager_email, po_number });
+        await api.post("/projects", { action: "add", project_name: name, client_name: client, team, job_number, client_project_manager, client_project_manager_email, po_number });
         toast.success(`Project "${name}" added under "${client}".`);
       }
       setProjectModal(null);
@@ -260,11 +276,23 @@ export default function ManageProjectsPage() {
             </button>
           )}
         </div>
+        <select className="form-select pm-team-select" aria-label="Team" value={team} onChange={(e) => setTeam(e.target.value)} title="Show only projects assigned to this team, or with its submissions">
+          <option value="">All teams</option>
+          {teamOptions.map((t) => <option key={t} value={t}>{t}</option>)}
+          <option value={NO_TEAM}>No team yet</option>
+        </select>
         <span className="pm-search-count">
           Showing {visibleGroups.length} of {clients.length} client{clients.length === 1 ? "" : "s"}
           {unassignedProjects.length > 0 && ` · ${unassignedProjects.length} unassigned`}
         </span>
         <div className="pm-toolbar-actions">
+          <div className="btn-group" role="group" aria-label="View">
+            {[["cards", "bi-grid-fill", "Cards"], ["list", "bi-list-ul", "List"]].map(([key, icon, label]) => (
+              <button key={key} type="button" className={`btn text-nowrap ${view === key ? "btn-secondary" : "btn-outline-secondary"}`} aria-pressed={view === key} onClick={() => changeView(key)} title={`${label} view`}>
+                <i className={`bi ${icon}`} /> {label}
+              </button>
+            ))}
+          </div>
           {canExport && (
             <button className="btn btn-outline-success text-nowrap" onClick={handleExport} disabled={exporting || (!clients.length && !projectDetails.length)} title="Download all projects and their clients (.xlsx)">
               <i className="bi bi-file-earmark-excel" /> {exporting ? "Exporting…" : "Export Projects"}
@@ -285,7 +313,23 @@ export default function ManageProjectsPage() {
       {canManage && !clients.length && <p className="text-muted small mb-3"><i className="bi bi-info-circle" /> Add a client first — every project needs one.</p>}
 
       <div className="pm-client-list">
-        {visibleGroups.map((g) => (
+        {view === "list" && (visibleGroups.length > 0 || showUnassigned) && (
+          <ProjectListTable
+            groups={[
+              ...visibleGroups.map((g) => ({ name: g.name, projects: visibleProjects(g.name, g.projects), projectCount: g.total, open: isOpen(g.name) })),
+              ...(showUnassigned ? [{ name: "Unassigned", isUnassigned: true, projects: visibleUnassigned, open: isOpen("Unassigned") }] : []),
+            ]}
+            canManage={canManage}
+            onToggle={toggleCollapsed}
+            onEditClient={(name) => setClientModal({ name })}
+            onDeleteClient={(name, projectCount) => setDeleteTarget({ kind: "client", name, projectCount })}
+            onAddProject={(name) => setProjectModal({ presetClient: name })}
+            onEditProject={(p) => setProjectModal({ initial: p })}
+            onDeleteProject={(name) => setDeleteTarget({ kind: "project", name })}
+          />
+        )}
+
+        {view === "cards" && visibleGroups.map((g) => (
           <ClientCard
             key={g.name}
             name={g.name}
@@ -294,14 +338,14 @@ export default function ManageProjectsPage() {
             canManage={canManage}
             onToggle={() => toggleCollapsed(g.name)}
             onEditClient={(name) => setClientModal({ name })}
-            onDeleteClient={(name, projectCount) => setDeleteTarget({ kind: "client", name, projectCount })}
+            onDeleteClient={(name) => setDeleteTarget({ kind: "client", name, projectCount: g.total })}
             onAddProject={() => setProjectModal({ presetClient: g.name })}
             onEditProject={(p) => setProjectModal({ initial: p })}
             onDeleteProject={(name) => setDeleteTarget({ kind: "project", name })}
           />
         ))}
 
-        {showUnassigned && (
+        {view === "cards" && showUnassigned && (
           <ClientCard
             name="Unassigned"
             isUnassigned
@@ -315,7 +359,7 @@ export default function ManageProjectsPage() {
         )}
 
         {!visibleGroups.length && !showUnassigned && clients.length > 0 && (
-          <div className="empty-state"><i className="bi bi-search" />No clients or projects match &quot;{search}&quot;.</div>
+          <div className="empty-state"><i className="bi bi-search" />No clients or projects match {q ? <>&quot;{search}&quot;{team && " for this team"}</> : "this team"}.</div>
         )}
         {!clients.length && (
           <div className="empty-state"><i className="bi bi-inbox" />No clients yet{canManage ? " — add one above to get started" : ""}.</div>
@@ -341,6 +385,7 @@ export default function ManageProjectsPage() {
         initial={projectModal?.initial || null}
         presetClient={projectModal?.presetClient}
         clients={clients}
+        teams={data?.teams || []}
         submitting={busy}
         onClose={() => setProjectModal(null)}
         onSubmit={handleSaveProject}

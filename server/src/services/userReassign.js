@@ -1,4 +1,4 @@
-const { Record, CompletedLog, ChangeOrder, User } = require("../models");
+const { Record, CompletedLog, ChangeOrder, Project, User } = require("../models");
 const { runAtomic } = require("./renameCascade");
 const { getCustomTeams } = require("./settingsService");
 
@@ -62,7 +62,8 @@ async function countOwned(username) {
 
 /**
  * Rewrites `team` and `createdBy` from `fromUser` to `toUser` in every owned collection.
- * A team like "old (Steel)" keeps its suffix and becomes "new (Steel)". All or nothing
+ * A team like "old (Steel)" keeps its suffix and becomes "new (Steel)". Projects assigned to
+ * `fromUser` move too (not counted). All or nothing
  * where the database supports transactions (see renameCascade.runAtomic); otherwise
  * re-running the same move finishes a half-done one. Returns modified counts.
  */
@@ -78,6 +79,7 @@ async function reassignOwned(fromUser, toUser) {
         .map(({ r, set }) => ({ updateOne: { filter: { _id: r._id }, update: { $set: set } } }));
       counts[key] = ops.length ? (await model.bulkWrite(ops, { session })).modifiedCount : 0;
     }
+    await Project.updateMany({ team: nameRegex(fromUser) }, { $set: { team: toUser } }, { session });
     return counts;
   });
 }

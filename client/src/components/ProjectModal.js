@@ -13,11 +13,13 @@ import SearchableDropdown from "./SearchableDropdown";
  * re-picking the client from the full list. Job Number and Client Project
  * Manager are optional — they fill the Weekly Status report's header. The
  * PM's email (optional) is who RFI emails to the client are addressed to. PO
- * Number (the client's purchase order) is optional too.
+ * Number (the client's purchase order) is optional too. Team (one of `teams`,
+ * optional) is who the project is assigned to: that team can open its detail page.
  */
-export default function ProjectModal({ open, onClose, onSubmit, submitting, initial, presetClient, clients }) {
+export default function ProjectModal({ open, onClose, onSubmit, submitting, initial, presetClient, clients, teams = [] }) {
   const [name, setName] = useState("");
   const [client, setClient] = useState("");
+  const [team, setTeam] = useState("");
   const [jobNumber, setJobNumber] = useState("");
   const [clientPm, setClientPm] = useState("");
   const [clientPmEmail, setClientPmEmail] = useState("");
@@ -28,6 +30,7 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
     if (open) {
       setName(initial?.name || "");
       setClient(initial?.client || presetClient || "");
+      setTeam(initial?.team || "");
       setJobNumber(initial?.job_number || "");
       setClientPm(initial?.client_project_manager || "");
       setClientPmEmail(initial?.client_project_manager_email || "");
@@ -40,7 +43,7 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
   function handleSubmit(e) {
     e.preventDefault();
     if (!name.trim() || !client.trim()) return;
-    onSubmit({ name: name.trim(), client: client.trim(), job_number: jobNumber.trim(), client_project_manager: clientPm.trim(), client_project_manager_email: clientPmEmail.trim(), po_number: poNumber.trim() });
+    onSubmit({ name: name.trim(), client: client.trim(), team, job_number: jobNumber.trim(), client_project_manager: clientPm.trim(), client_project_manager_email: clientPmEmail.trim(), po_number: poNumber.trim() });
   }
 
   return (
@@ -87,6 +90,17 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
                   required
                 />
                 {!clients.length && <div className="text-muted small mt-1">No clients yet — add one before creating a project.</div>}
+              </div>
+              <div className="col-12">
+                <label className="form-label small fw-bold" htmlFor="project-team">Team</label>
+                <select id="project-team" className="form-select" value={team} onChange={(e) => setTeam(e.target.value)}>
+                  <option value="">Select a team…</option>
+                  {/* A saved team whose user no longer exists stays selectable. */}
+                  {(team && !teams.includes(team) ? [...teams, team] : teams).map((t) => (
+                    <option key={t} value={t}>{t}</option>
+                  ))}
+                </select>
+                <div className="text-muted small mt-1">This team can open the project&apos;s detail page.</div>
               </div>
               <div className="col-sm-6">
                 <label className="form-label small fw-bold">Job Number</label>

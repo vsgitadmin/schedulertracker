@@ -20,6 +20,15 @@ function teamMatch(team, username) {
   return team === username || team.startsWith(username + "(") || team.startsWith(username + " ");
 }
 
+/** The user a stored team value ("tl", "tl (…)") refers to, from `usernames` — the closest match, so
+ * "john smith" isn't taken for "john". A value matching nobody (e.g. a deleted user) is returned as is. */
+function teamOwner(team, usernames) {
+  const value = String(team || "").trim();
+  const lower = value.toLowerCase();
+  const matches = usernames.filter((u) => teamMatch(lower, u.toLowerCase()));
+  return matches.sort((a, b) => b.length - a.length)[0] || value;
+}
+
 /** A Record/CompletedLog row belongs to a user when they created it or its team
  * is theirs. `usernameLower` must already be lowercased. */
 function belongsTo(row, usernameLower) {
@@ -222,4 +231,4 @@ async function loadRecords(username = "", role = "admin", teamsFilter = null, op
   return records;
 }
 
-module.exports = { loadRecords, rowToRecord, completedLogToRow, teamMatch, belongsTo };
+module.exports = { loadRecords, rowToRecord, completedLogToRow, teamMatch, teamOwner, belongsTo };

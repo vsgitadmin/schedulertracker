@@ -5,7 +5,7 @@ import AppLayout from "../../components/AppLayout";
 
 /**
  * Shown when a user opens a project from Manage Projects & Clients that
- * they're not the Team or Created By on, and aren't linked to through a
+ * isn't assigned to their team, they're not the Team or Created By on, and aren't linked to through a
  * "view each other's records" management user (see `accessible` in
  * GET /api/projects).
  */

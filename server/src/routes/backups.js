@@ -11,6 +11,7 @@ const {
   restoreFullBackup,
   listFullBackups,
   resolveFullBackup,
+  deleteFullBackup,
   currentJob,
 } = require("../services/fullBackup");
 
@@ -24,7 +25,7 @@ function sendBackupError(res, e) {
   throw e;
 }
 
-/** Restoring overwrites everything, so the admin re-enters their own login password to confirm. */
+/** Restoring overwrites everything and deleting can't be undone, so the admin re-enters their own login password to confirm. */
 async function passwordMatches(req) {
   const user = await User.findById(req.session.userId).select("password").lean();
   if (!user) return false;
@@ -52,6 +53,18 @@ router.get("/:name/download", requireRole("admin"), async (req, res) => {
   const p = resolveFullBackup(req.params.name);
   if (!p) return res.status(404).json({ ok: false, error: "Backup not found" });
   res.download(p, req.params.name);
+});
+
+/** DELETE /api/backups/:name — { password }. Permanently remove one stored archive. */
+router.delete("/:name", requireRole("admin"), async (req, res) => {
+  if (!resolveFullBackup(req.params.name)) return res.status(404).json({ ok: false, error: "Backup not found" });
+  if (!(await passwordMatches(req))) return res.status(403).json({ ok: false, error: "Incorrect password." });
+  try {
+    deleteFullBackup(req.params.name, { by: req.session.username });
+    res.json({ ok: true });
+  } catch (e) {
+    sendBackupError(res, e);
+  }
 });
 
 /** POST /api/backups/:name/restore — { password }. Restore from a stored archive. */

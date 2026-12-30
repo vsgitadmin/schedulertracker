@@ -945,6 +945,54 @@ function touch(co, user) {
   co.updatedAt = new Date();
 }
 
+/** PUT /api/change-orders/:id/details — just the CO's main fields and linked submissions, from the
+ * Mark Up workspace without re-saving the whole form. Same rules as PUT /:id. Body: any of { co_number,
+ * date, change_type, notes, hours, currency, amount, linked_submission_ids } — fields not sent are left alone. */
+router.put("/:id/details", requireRole(...CO_MARKUP_ROLES), requireCoMarkupEdit, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ ok: false, error: "Change order not found." });
+  const user = req.session.username;
+  const b = req.body || {};
+  const co = await ChangeOrder.findById(req.params.id);
+  if (!co) return res.status(404).json({ ok: false, error: "Change order not found." });
+
+  if (b.co_number !== undefined) co.coNumber = String(b.co_number ?? "").trim();
+  if (b.change_type !== undefined) co.changeType = String(b.change_type ?? "").trim();
+  if (b.date !== undefined) co.date = statusEngine.parseDate(String(b.date ?? "").trim());
+  if (!co.coNumber || !co.date || !co.changeType) {
+    return res.status(400).json({ ok: false, error: "CO #, Date and Change are required." });
+  }
+  if (b.notes !== undefined) co.notes = String(b.notes ?? "").trim();
+  if (b.currency !== undefined) co.currency = String(b.currency ?? "").trim() || "USD";
+  for (const key of ["hours", "amount"]) {
+    if (b[key] === undefined) continue;
+    const n = Number(b[key]);
+    if (!Number.isFinite(n) || n < 0) return res.status(400).json({ ok: false, error: "Hours and Amount can't be negative or non-numeric." });
+    co[key] = n;
+  }
+  if (b.hours !== undefined || b.amount !== undefined) {
+    const total = computeTotal(co.hours || 0, co.amount || 0, co.peFee);
+    const totalError = checkItemsWithinTotal(total, co.changeItems || []);
+    if (totalError) return res.status(400).json({ ok: false, error: totalError });
+    co.total = total;
+  }
+  const linksSent = Array.isArray(b.linked_submission_ids);
+  if (linksSent) co.linkedSubmissionIds = parseLinkedSubmissionIds(b.linked_submission_ids);
+  // A team lead's or coordinator's edit resubmits a Rejected CO, as in PUT /:id.
+  if (["team_lead", "coordinator"].includes(req.session.role) && (co.approval || "Pending") !== "Pending") {
+    co.set({ approval: "Pending", approvalBy: user, approvalAt: new Date() });
+  }
+  touch(co, user);
+  await co.save();
+
+  if (linksSent) {
+    if (!isAwaitingApproval(co)) await moveBillableSubmissionsToCo(co, co.linkedSubmissionIds || [], user);
+    // Already-released CO: newly linked submissions follow its released state.
+    if (co.invoiceReleased === "Yes") await releaseLinkedRecordInvoices(co);
+  }
+  writeLog("EDIT-CHANGE-ORDER", `${coLogLabel(co)} (details from Mark Up)`, user, co.project);
+  res.json({ ok: true, message: `Change Order #${co.coNumber} updated.`, change_order: toRow(co) });
+});
+
 /** POST /api/change-orders/:id/points — add a markup point. Body: { text }. */
 router.post("/:id/points", requireRole(...CO_MARKUP_ROLES), requireCoMarkupEdit, async (req, res) => {
   const text = String(req.body?.text || "").trim();
