@@ -186,11 +186,10 @@ router.get("/:id/projects", requireAuth, async (req, res) => {
   if (req.session.role !== "client") {
     return res.json(await projectsByTeam([h], await staffRowsDueFrom(viewerOf(req), h.date), false));
   }
-  const user = await User.findById(req.session.userId).select("role clientName").lean();
-  const clientName = user?.role === "client" ? user.clientName : "";
+  const user = await User.findById(req.session.userId).select("role clientName email").lean();
   // The client's calendar shows these as one row (mergeForClient).
   const merged = (await Holiday.find({ date: h.date }).lean()).filter((x) => x.name.toLowerCase() === h.name.toLowerCase());
-  res.json(await projectsByTeam(merged, clientName ? await clientRowsDueFrom(clientName, h.date) : [], true));
+  res.json(await projectsByTeam(merged, user?.role === "client" ? await clientRowsDueFrom(user, h.date) : [], true));
 });
 
 /** POST /api/holidays — admin only. Body: { date: "YYYY-MM-DD", day, name, type, department_ids, zonal_team_ids }. */

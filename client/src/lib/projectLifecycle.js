@@ -44,11 +44,11 @@ export const isFabType = (submissionType) => FAB_TYPES.has(String(submissionType
 export const linkNeedsBfa = (form) => isFabType(form.submission_type);
 
 /** Whether the form must have an OFA linked (same server rule): every non-OFA submission unless its
- * date is tentative. `saved` is the record being edited — one saved with a real date only needs
+ * date is tentative or it's a Direct Fab. `saved` is the record being edited — one saved with a real date only needs
  * it when it's a FAB, and not if that FAB had no link before the rule. */
 export function linkRequired(form, saved = null) {
-  if (!form.submission_type || form.submission_type === "OFA" || form.tentative_date) return false;
-  if (!saved || saved.tentative_date) return true;
+  if (!form.submission_type || form.submission_type === "OFA" || form.tentative_date || form.direct_fab) return false;
+  if (!saved || saved.tentative_date || saved.direct_fab) return true;
   if (!isFabType(form.submission_type)) return false;
   return !isFabType(saved.submission_type) || (saved.linked_ofa_ids || []).length > 0;
 }

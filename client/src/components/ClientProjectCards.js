@@ -120,7 +120,7 @@ export default function ClientProjectCards() {
       ) : error ? (
         <div className="text-danger small py-3">Couldn&apos;t load your projects.</div>
       ) : !projects.length ? (
-        <div className="text-center text-muted py-4">{search ? "No projects match your search." : "No projects to show."}</div>
+        <div className="text-center text-muted py-4">{search ? "No projects match your search." : "No projects are linked to your login yet. Please contact Vectorshades."}</div>
       ) : (
         <div className="cpc-grid">
           {projects.map((p) => <ProjectCard key={p.name} p={p} />)}

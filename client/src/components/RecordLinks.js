@@ -56,7 +56,7 @@ export default function RecordLinks({ recordId, showEmpty = false }) {
 
   if (!linkedOfas.length && !followUps.length) {
     if (!showEmpty || isLoading) return null;
-    return <div className="text-muted small">No linked submissions.</div>;
+    return <div className="text-muted small">{data?.direct_fab ? "Direct Fab — no OFA linked." : "No linked submissions."}</div>;
   }
   return (
     <div>

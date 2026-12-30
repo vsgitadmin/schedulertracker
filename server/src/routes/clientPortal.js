@@ -23,7 +23,7 @@ const { resolveProjectImagePath, RFI_MARKUPS_DIR, saveUploadedFile, deleteRfiMar
 
 /**
  * The client login's API — the only one (besides /api/auth) a client-role session can
- * reach. Read-only apart from answering RFIs, and scoped to the linked client by
+ * reach. Read-only apart from answering RFIs, and scoped to the login's own projects by
  * services/clientScope.js.
  *
  * The client uses the same pages as staff: middleware/clientGate.js sends those pages'
@@ -40,7 +40,7 @@ async function requireClient(req, res, next) {
   if (!req.session?.userId || req.session.role !== "client") {
     return res.status(req.session?.username ? 403 : 401).json({ ok: false, error: req.session?.username ? "Permission denied" : "Not authenticated" });
   }
-  const user = await User.findById(req.session.userId).select("username role clientName").lean();
+  const user = await User.findById(req.session.userId).select("username role clientName email").lean();
   if (!user || user.role !== "client") return res.status(401).json({ ok: false, error: "Not authenticated" });
   if (!user.clientName) {
     return res.status(403).json({ ok: false, error: "Your account isn't linked to a client yet. Please contact Vectorshades." });
@@ -249,7 +249,7 @@ function projectStats(submissions, rfis, changeOrders) {
 /** GET /api/client-portal — every project's RFIs and change orders together, for the RFIs & Projects page. */
 router.get("/", requireClient, async (req, res) => {
   const { clientName } = req.clientUser;
-  const data = await loadClientData(clientName);
+  const data = await loadClientData(req.clientUser);
   const names = namesOf(data);
   const rfis = data.rfis.map((r) => toRfiRow(r, names)).sort(byDateDesc("date"));
   const stats = projectStats(data.submissions.map((r) => toRecordRow(r, clientName)), rfis, data.changeOrders);
@@ -277,7 +277,7 @@ const notFound = (res, what) => res.status(404).json({ ok: false, error: `${what
 /** Loads the client's data for a view, plus its submissions as page rows. */
 async function loadView(req) {
   const { clientName } = req.clientUser;
-  const data = await loadClientData(clientName);
+  const data = await loadClientData(req.clientUser);
   return { data, names: namesOf(data), records: data.submissions.map((r) => toRecordRow(r, clientName)) };
 }
 
@@ -302,7 +302,7 @@ router.get("/records", requireClient, async (req, res) => {
  * Flexible Holiday on the same date leaves that work out, so it isn't announced twice; skipped
  * when none of the client's jobs is affected. `message` is the admin's template for the leave
  * type, filled in (services/holidayMessages.js). */
-const HOLIDAY_NOTICE_DAYS = 30;
+const HOLIDAY_NOTICE_DAYS = 5;
 const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 router.get("/holiday-alerts", requireClient, async (req, res) => {
   const now = new Date();
@@ -539,7 +539,7 @@ function mailRfiResponse({ rfi, label, count, username, clientName }) {
  */
 router.post("/rfis/:id/responses", requireClient, async (req, res) => {
   const { username, clientName } = req.clientUser;
-  const { rfi } = (await findClientRfi(clientName, req.params.id)) || {};
+  const { rfi } = (await findClientRfi(req.clientUser, req.params.id)) || {};
   if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
 
   const responses = (Array.isArray(req.body?.responses) ? req.body.responses : [])
@@ -601,7 +601,7 @@ router.post("/rfis/:id/responses", requireClient, async (req, res) => {
  */
 router.put("/rfis/:id/drafts", requireClient, async (req, res) => {
   const { username, clientName } = req.clientUser;
-  const { rfi } = (await findClientRfi(clientName, req.params.id)) || {};
+  const { rfi } = (await findClientRfi(req.clientUser, req.params.id)) || {};
   if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
 
   const drafts = (Array.isArray(req.body?.responses) ? req.body.responses : []).map((r) => ({
@@ -652,7 +652,7 @@ router.put("/rfis/:id/drafts", requireClient, async (req, res) => {
  */
 router.post("/rfis/:id/complete", requireClient, async (req, res) => {
   const { username, clientName } = req.clientUser;
-  const { rfi } = (await findClientRfi(clientName, req.params.id)) || {};
+  const { rfi } = (await findClientRfi(req.clientUser, req.params.id)) || {};
   if (!rfi) return res.status(404).json({ ok: false, error: "RFI not found." });
 
   const only = Array.isArray(req.body?.question_ids) ? new Set(req.body.question_ids.map(String)) : null;
@@ -713,7 +713,7 @@ router.post("/rfis/:id/complete", requireClient, async (req, res) => {
 // the RFI is this client's. No edit roles, so every upload/edit/delete route answers 403.
 router.use("/rfis/:id/markups", (req, res, next) => {
   requireClient(req, res, async () => {
-    const found = await findClientRfi(req.clientUser.clientName, req.params.id);
+    const found = await findClientRfi(req.clientUser, req.params.id);
     if (!found) return res.status(404).json({ ok: false, error: "RFI not found." });
     // The shared route's listing also names the uploader, whoever placed each image, and every
     // linked submission — staff names stay internal; the client's own names are kept.

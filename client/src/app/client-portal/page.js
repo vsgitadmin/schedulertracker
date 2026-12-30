@@ -105,7 +105,7 @@ function ClientPortal({ data }) {
       {!list.length ? (
         <div className="empty-state">
           <i className="bi bi-inbox" />
-          <div>{tab === "rfis" && rfiFilter === "open" && !q ? "No RFIs are waiting for your response." : "Nothing to show."}</div>
+          <div>{!data.projects.length ? "No projects are linked to your login yet. Please contact Vectorshades." : tab === "rfis" && rfiFilter === "open" && !q ? "No RFIs are waiting for your response." : "Nothing to show."}</div>
         </div>
       ) : tab === "rfis" ? (
         rows.map((r) => <ClientRfiCard key={r.id} rfi={r} clientName={data.client} onViewMarkup={(rfi) => setMarkupRfiId(rfi.id)} />)

@@ -17,7 +17,7 @@ const userSchema = new mongoose.Schema({
   linkedTls: { type: [String], default: [] }, // user / coordinator / qaqc roles
   defaultTl: { type: String, default: "" }, // qaqc only — auto-selected team on login
   // client role only — the Client (master-list name) this login belongs to; the client portal
-  // shows that client's data and nothing else (services/clientScope.js).
+  // shows only that client's projects that list this login's `email` (services/clientScope.js).
   clientName: { type: String, default: "", trim: true },
   birthday: { type: String, default: "" }, // "MM-DD", no year
   email: { type: String, default: "", trim: true, lowercase: true }, // optional; "" = none

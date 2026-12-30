@@ -63,27 +63,32 @@ async function resolveLinkedOfaIds(raw, project, submissionType, selfId = null) 
   return ids.filter((id) => allowed.has(id) && id !== selfId);
 }
 
+/** "Direct Fab" (fabricated without an OFA) only applies to type FAB. `raw` is a boolean or FormData text. */
+const resolveDirectFab = (raw, submissionType) =>
+  String(submissionType || "").trim().toUpperCase() === "FAB" && String(raw ?? "").trim().toLowerCase() === "true";
+
 const LINK_REQUIRED_ERROR = "Link at least one completed OFA or Reapproval of this project.";
 
 /**
  * Error text when a submission's OFA links aren't allowed, else null:
- * - a new non-OFA submission needs at least one OFA / Reapproval linked, unless its date is tentative;
+ * - a new non-OFA submission needs at least one OFA / Reapproval linked, unless its date is tentative
+ *   or it is a Direct Fab;
  * - each one linked to a FAB-group submission must have its BFA received, tentative or not.
  *
- * `before` is the stored submission on an edit. Replacing its tentative date by a real one is
- * checked like a new submission. Otherwise only FAB-group ones are: links already there are left
+ * `before` is the stored submission on an edit. Replacing its tentative date by a real one, or
+ * it no longer being a Direct Fab, is checked like a new submission. Otherwise only FAB-group ones are: links already there are left
  * alone, and one saved without any link before this rule can still be edited.
  *
  * `requestedIds` are the ids asked for, `linkedOfaIds` those still valid (resolveLinkedOfaIds):
  * a stored link whose OFA was since reopened drops out without blocking the edit.
  */
-async function ofaLinkError({ project, submissionType, tentativeDate, requestedIds, linkedOfaIds, before = null }) {
+async function ofaLinkError({ project, submissionType, tentativeDate, directFab = false, requestedIds, linkedOfaIds, before = null }) {
   if (OFA_TYPE_RE.test(submissionType || "")) return null;
-  const isNew = !before || (!!before.tentativeDate && !tentativeDate);
+  const isNew = !before || (!!before.tentativeDate && !tentativeDate) || (!!before.directFab && !directFab);
   const wasFab = !isNew && isFabType(before.submissionType);
   const settled = wasFab ? (before.linkedOfaIds || []).map(Number) : [];
   if (!linkedOfaIds.length) {
-    if (tentativeDate) return null;
+    if (tentativeDate || directFab) return null;
     if (isNew) return LINK_REQUIRED_ERROR;
     if (!isFabType(submissionType)) return null;
     const nothingToKeep = wasFab && !settled.length && !requestedIds.length;
@@ -99,4 +104,4 @@ async function ofaLinkError({ project, submissionType, tentativeDate, requestedI
   return `BFA is not marked received on ${missing.map((id) => `#${id}`).join(", ")}. Enter its BFA Received Date first.`;
 }
 
-module.exports = { LINKABLE_TYPE_RE, FAB_TYPES, loadProjectOfas, parseLinkedOfaIds, resolveLinkedOfaIds, ofaLinkError };
+module.exports = { LINKABLE_TYPE_RE, FAB_TYPES, loadProjectOfas, parseLinkedOfaIds, resolveLinkedOfaIds, resolveDirectFab, ofaLinkError };

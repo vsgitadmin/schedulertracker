@@ -13,7 +13,7 @@ const { recomputeAmounts } = require("./billingAmounts");
 const { syncCompletedLogByIds } = require("./completedLogArchiver");
 const { stageCapError, replaceSubmission, billedStage } = require("./stageCap");
 const { getTeamsFromUsers } = require("./userHelpers");
-const { EMAIL_RE } = require("./rfiEmail");
+const { parseEmailList } = require("./rfiEmail");
 
 function splitCsvList(s) {
   return String(s || "")
@@ -105,17 +105,15 @@ const HANDLERS = {
       const details = {};
       if (project) {
         const team = cell(row, 2);
-        const email = cell(row, 5).toLowerCase();
+        const email = parseEmailList(cell(row, 5)); // several allowed in the one cell
         if (team) {
           if (teams.has(team.toLowerCase())) details.team = teams.get(team.toLowerCase());
           else errors.push(`${client} / ${project}: team '${team}' not saved — it must be a team lead or management username.`);
         }
         if (cell(row, 3)) details.jobNumber = cell(row, 3);
         if (cell(row, 4)) details.clientProjectManager = cell(row, 4);
-        if (email) {
-          if (EMAIL_RE.test(email)) details.clientProjectManagerEmail = email;
-          else errors.push(`${client} / ${project}: email '${email}' not saved — it isn't a valid address.`);
-        }
+        if (email.error) errors.push(`${client} / ${project}: email not saved — ${email.error}`);
+        else if (email.list.length) details.clientProjectManagerEmail = email.list.join(", ");
         if (cell(row, 6)) details.poNumber = cell(row, 6);
       }
       try {

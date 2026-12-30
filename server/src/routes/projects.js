@@ -23,7 +23,7 @@ const { filterChangeOrdersForViewer } = require("./changeOrders");
 const { BILLING_STAGES, isChangeOrderSteelType } = require("../utils/billingStages");
 const { renameProject, renameClient, RenameError } = require("../services/renameCascade");
 const { displayPct } = require("../utils/percentage");
-const { EMAIL_RE } = require("../services/rfiEmail");
+const { parseEmailList } = require("../services/rfiEmail");
 
 const router = createSafeRouter();
 
@@ -35,7 +35,7 @@ function optionalProjectDetails(b) {
   const set = {};
   if (b.job_number != null) set.jobNumber = String(b.job_number).trim();
   if (b.client_project_manager != null) set.clientProjectManager = String(b.client_project_manager).trim();
-  if (b.client_project_manager_email != null) set.clientProjectManagerEmail = String(b.client_project_manager_email).trim().toLowerCase();
+  if (b.client_project_manager_email != null) set.clientProjectManagerEmail = parseEmailList(b.client_project_manager_email).list.join(", ");
   if (b.po_number != null) set.poNumber = String(b.po_number).trim();
   return set;
 }
@@ -52,10 +52,10 @@ async function projectTeam(b, current = "") {
   return (await getTeamsFromUsers()).includes(team) ? { team } : { error: "Team not found." };
 }
 
-/** An error message when the Client Project Manager email sent isn't a valid address (blank is fine), else null. */
+/** An error message when the Client Project Manager email(s) sent aren't valid addresses (blank is fine), else null. */
 function pmEmailError(b) {
-  const { clientProjectManagerEmail: email } = optionalProjectDetails(b);
-  return email && !EMAIL_RE.test(email) ? "Enter a valid Client Project Manager email." : null;
+  const { error } = parseEmailList(b.client_project_manager_email);
+  return error ? `Client Project Manager Email: ${error}` : null;
 }
 
 /**
@@ -433,9 +433,9 @@ router.post("/:name/report-details", requireAuth, async (req, res) => {
     return res.status(403).json({ ok: false, error: "You don't have permission to update this project." });
   }
   const name = decodeURIComponent(req.params.name);
-  const emailError = pmEmailError(req.body);
-  if (emailError) return res.status(400).json({ ok: false, error: emailError });
   const set = optionalProjectDetails(req.body);
+  // The emails decide which client logins see the project, so only Add / Edit Project sets them.
+  delete set.clientProjectManagerEmail;
   if (!Object.keys(set).length) return res.json({ ok: true });
   await Project.updateOne({ name }, { $set: set }, { upsert: true });
   writeLog("PROJECT-REPORT-DETAILS", `'${name}' ${JSON.stringify(set)}`, req.session.username);

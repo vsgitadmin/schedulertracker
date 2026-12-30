@@ -24,7 +24,7 @@ const { normalizePct, editedPct } = require("../utils/percentage");
 const { percentageLockError } = require("../services/billingLocks");
 const { stageCapError, replaceSubmission } = require("../services/stageCap");
 const { requiresBfa } = require("../utils/bfa");
-const { LINKABLE_TYPE_RE, FAB_TYPES, loadProjectOfas, parseLinkedOfaIds, resolveLinkedOfaIds, ofaLinkError } = require("../services/ofaLinks");
+const { LINKABLE_TYPE_RE, FAB_TYPES, loadProjectOfas, parseLinkedOfaIds, resolveLinkedOfaIds, resolveDirectFab, ofaLinkError } = require("../services/ofaLinks");
 
 const BILLABLE_ROLES = ["admin", "management", "team_lead"];
 // Roles that see the Add Record form (canEdit in RecordsDashboard.js).
@@ -293,10 +293,11 @@ router.post("/", requireAuth, upload.single("onhold_file"), async (req, res) => 
       if (Number.isFinite(pct)) percentage = normalizePct(pct);
     }
     // A new non-OFA submission must follow up on at least one completed OFA or Reapproval,
-    // unless its date is tentative. A FAB can only link ones whose BFA is received.
+    // unless its date is tentative or it's a Direct Fab. A FAB can only link ones whose BFA is received.
     const linkedOfaIds = await resolveLinkedOfaIds(b.linked_ofa_ids, project, submissionType);
+    const directFab = resolveDirectFab(b.direct_fab, submissionType);
     const linkError = await ofaLinkError({
-      project, submissionType, tentativeDate, requestedIds: parseLinkedOfaIds(b.linked_ofa_ids), linkedOfaIds,
+      project, submissionType, tentativeDate, directFab, requestedIds: parseLinkedOfaIds(b.linked_ofa_ids), linkedOfaIds,
     });
     if (linkError) return res.status(400).json({ ok: false, error: linkError });
     // The project's IFA / IFC submissions can't add up to more than 100%.
@@ -329,6 +330,7 @@ router.post("/", requireAuth, upload.single("onhold_file"), async (req, res) => 
       typeCompleted: statusOverride === "COMPLETED",
       typeCompletedAt: statusOverride === "COMPLETED" ? completedAt : null,
       linkedOfaIds,
+      directFab,
     });
 
     if (statusOverride === "ON HOLD") {
@@ -475,10 +477,12 @@ router.put("/:id", requireAuth, upload.single("onhold_file"), async (req, res) =
       submissionType,
       existing.legacyId
     );
+    existing.directFab = resolveDirectFab(b.direct_fab !== undefined ? b.direct_fab : existing.directFab, submissionType);
     const linkError = await ofaLinkError({
       project,
       submissionType,
       tentativeDate,
+      directFab: existing.directFab,
       requestedIds: parseLinkedOfaIds(b.linked_ofa_ids !== undefined ? b.linked_ofa_ids : before.linkedOfaIds),
       linkedOfaIds: existing.linkedOfaIds.map(Number),
       before,
@@ -770,7 +774,7 @@ router.get("/:id/linked", requireAuth, async (req, res) => {
   const wanted = new Set(record.linked_ofa_ids);
   const linkedOfas = wanted.size ? (await loadProjectOfas(record.project)).filter((r) => wanted.has(r.id)) : [];
   const followUps = (await Record.find({ linkedOfaIds: Number(record.id) }).sort({ subDate: 1 }).lean()).map(rowToRecord);
-  res.json({ linked_ofas: linkedOfas, follow_ups: followUps });
+  res.json({ linked_ofas: linkedOfas, follow_ups: followUps, direct_fab: record.direct_fab });
 });
 
 /** GET /api/records/by-client?client=X — role-scoped drill-down listing. */

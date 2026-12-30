@@ -24,7 +24,8 @@ const projectSchema = new mongoose.Schema({
   // Project modal, or from the prompt shown before downloading the report.
   jobNumber: { type: String, default: "", trim: true },
   clientProjectManager: { type: String, default: "", trim: true },
-  // The client PM's email (optional): RFI emails to the client are addressed to it (services/rfiEmail.js).
+  // The client PM's email(s), optional, ", " between them: RFI emails to the client are addressed to them (services/rfiEmail.js),
+  // and only client logins with one of these emails see the project (services/clientScope.js).
   clientProjectManagerEmail: { type: String, default: "", trim: true, lowercase: true },
   // The client's Purchase Order number for the project (optional), set from the
   // Add/Edit Project modal on the Manage Projects page.

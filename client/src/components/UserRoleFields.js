@@ -94,7 +94,7 @@ export default function UserRoleFields({ form, setForm, teamLeadAndMgmtUsernames
       {isClient && (
         <div className="mb-2 border rounded p-2">
           <div className="fw-semibold mb-1">Linked Client</div>
-          <div className="small text-muted mb-1">This login sees only this client&apos;s projects, and can answer the RFIs sent to them.</div>
+          <div className="small text-muted mb-1">This login sees only this client&apos;s projects that list its email (above) under Client Project Manager Email, and can answer the RFIs sent to them.</div>
           <SearchableDropdown strict value={form.client_name || ""} onChange={(v) => set({ client_name: v })} options={masterLists?.clients || []} placeholder="Search client…" />
         </div>
       )}

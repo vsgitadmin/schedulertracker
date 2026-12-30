@@ -81,14 +81,23 @@ router.use(asyncHandler(requireRole("admin", "client")), asyncHandler(async (req
     req.viewer = { role: "admin", username: req.session.username };
     return next();
   }
-  const u = await User.findById(req.session.userId).select("username role clientName").lean();
+  const u = await User.findById(req.session.userId).select("username role clientName email").lean();
   if (!u || u.role !== "client") return res.status(401).json({ ok: false, error: "Not authenticated" });
   if (!u.clientName) return res.status(403).json({ ok: false, error: "Your account isn't linked to a client yet. Please contact Vectorshades." });
-  req.viewer = { role: "client", username: u.username, clientName: u.clientName };
+  const projects = (await loadClientProjects(u)).map((p) => p.name);
+  req.viewer = { role: "client", username: u.username, clientName: u.clientName, projects };
   next();
 }));
 
 const isClient = (req) => req.viewer.role === "client";
+
+/** A client login sees its company's suggestions that are general (no project), on its own projects, or its own. */
+const clientFilter = ({ clientName, projects, username }) => ({
+  clientName,
+  $or: [{ project: { $in: ["", null, ...projects] } }, { createdBy: username }],
+});
+const clientMaySee = (s, { clientName, projects, username }) =>
+  s.clientName === clientName && (!s.project || projects.includes(s.project) || s.createdBy === username);
 
 /** "reply" / "status" when an admin has replied or changed the status since this client login
  * last opened the suggestion (the latest of the two), else null. */
@@ -142,7 +151,7 @@ function toClient(s, req) {
 async function loadVisible(req, res) {
   const id = req.params.id;
   const s = mongoose.isValidObjectId(id) ? await Suggestion.findById(id) : null;
-  if (!s || (isClient(req) && s.clientName !== req.viewer.clientName)) {
+  if (!s || (isClient(req) && !clientMaySee(s, req.viewer))) {
     res.status(404).json({ ok: false, error: "Not found." });
     return null;
   }
@@ -150,7 +159,7 @@ async function loadVisible(req, res) {
 }
 
 /** Validated type/title/description/priority/project from a client's form: { fields } or { error }. */
-async function parseClientFields(req) {
+function parseClientFields(req) {
   const b = req.body;
   const type = String(b.type || "Suggestion");
   const priority = String(b.priority || "Medium");
@@ -162,26 +171,23 @@ async function parseClientFields(req) {
   if (!title) return { error: "Title is required." };
   if (title.length > MAX_TITLE) return { error: `Title must be at most ${MAX_TITLE} characters.` };
   if (description.length > MAX_TEXT) return { error: `Description must be at most ${MAX_TEXT} characters.` };
-  if (project) {
-    const own = await loadClientProjects(req.viewer.clientName);
-    if (!own.some((p) => p.name === project)) return { error: `Project '${project}' not found.` };
-  }
+  if (project && !req.viewer.projects.includes(project)) return { error: `Project '${project}' not found.` };
   return { fields: { type, priority, title, description, project } };
 }
 
-/** GET /api/suggestions — newest first. Clients get their own client's; admins get all, plus the
+/** GET /api/suggestions — newest first. Clients get those they may see (clientFilter); admins get all, plus the
  * filter lists. Also returns the allowed values and, for clients, their projects for the form. */
 router.get("/", async (req, res) => {
-  const filter = isClient(req) ? { clientName: req.viewer.clientName } : {};
+  const filter = isClient(req) ? clientFilter(req.viewer) : {};
   const rows = await Suggestion.find(filter).sort({ createdAt: -1 }).lean();
-  const projects = isClient(req) ? (await loadClientProjects(req.viewer.clientName)).map((p) => p.name) : [];
+  const projects = isClient(req) ? req.viewer.projects : [];
   res.json({ suggestions: rows.map((s) => toClient(s, req)), projects, types: TYPES, priorities: PRIORITIES, statuses: STATUSES });
 });
 
 /** POST /api/suggestions — client only: raise one. Multipart: the form fields plus optional "images". */
 router.post("/", acceptImages, async (req, res) => {
   if (!isClient(req)) return res.status(403).json({ ok: false, error: "Only client users can raise suggestions." });
-  const { fields, error } = await parseClientFields(req);
+  const { fields, error } = parseClientFields(req);
   if (error) return res.status(400).json({ ok: false, error });
   const files = req.files || [];
   const fileError = checkImages(files);
@@ -206,14 +212,14 @@ router.post("/", acceptImages, async (req, res) => {
   res.json({ ok: true, message: `${s.type} #${s.number} submitted.`, suggestion: toClient(s, req) });
 });
 
-/** GET /api/suggestions/unread — client: how many of their client's suggestions have an admin
+/** GET /api/suggestions/unread — client: how many of the suggestions they may see have an admin
  * reply or status change this login hasn't opened yet, plus those (newest first) for the nav
  * badge / pop-up.
  * Admins get 0 — they're notified through the bell instead. */
 router.get("/unread", async (req, res) => {
   if (!isClient(req)) return res.json({ count: 0, items: [] });
   const rows = await Suggestion.find({
-    clientName: req.viewer.clientName,
+    ...clientFilter(req.viewer),
     lastAdminUpdateAt: { $ne: null },
     clientSeenBy: { $ne: req.viewer.username },
   })
@@ -250,7 +256,7 @@ router.put("/:id", acceptImages, async (req, res) => {
   const s = await loadVisible(req, res);
   if (!s) return;
   if (s.status !== "New") return res.status(400).json({ ok: false, error: "This can't be edited once it's being reviewed. Add a note instead." });
-  const { fields, error } = await parseClientFields(req);
+  const { fields, error } = parseClientFields(req);
   if (error) return res.status(400).json({ ok: false, error });
   const files = req.files || [];
   const fileError = checkImages(files, s.attachments.length);

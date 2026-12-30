@@ -12,7 +12,7 @@ const { refreshAmounts } = require("../services/billingAmounts");
 const { stageCapError, replaceSubmission } = require("../services/stageCap");
 const { getAllowedTeamsForUser, getCrossTeamPeers } = require("../services/userHelpers");
 const { requiresBfa } = require("../utils/bfa");
-const { parseLinkedOfaIds, ofaLinkError } = require("../services/ofaLinks");
+const { parseLinkedOfaIds, resolveDirectFab, ofaLinkError } = require("../services/ofaLinks");
 const statusEngine = require("../services/statusEngine");
 
 const parseTentative = (v) => ["true", "yes", "1", "on"].includes(String(v ?? "").trim().toLowerCase());
@@ -85,6 +85,7 @@ function toClient(e) {
     transmittal_number: e.transmittalNumber || "",
     bfa_received_date: e.bfaReceivedDate ? statusEngine.fmtDateOnlyISO(e.bfaReceivedDate) : "",
     linked_ofa_ids: (e.linkedOfaIds || []).map(String),
+    direct_fab: !!e.directFab,
   };
 }
 
@@ -227,6 +228,10 @@ router.put("/:id", requireAuth, async (req, res) => {
   if (b.tentative_date !== undefined) update.tentativeDate = parseTentative(b.tentative_date);
   if (b.transmittal_number !== undefined) update.transmittalNumber = String(b.transmittal_number || "").trim();
   if (b.linked_ofa_ids !== undefined) update.linkedOfaIds = parseLinkedOfaIds(b.linked_ofa_ids);
+  // Also cleared when the type is no longer FAB, whether or not the form sent it.
+  if (b.direct_fab !== undefined || !resolveDirectFab(true, submissionType)) {
+    update.directFab = resolveDirectFab(b.direct_fab, submissionType);
+  }
   if (!requiresBfa(submissionType)) update.bfaReceivedDate = null;
   else if (b.bfa_received_date !== undefined) {
     const bfaRaw = String(b.bfa_received_date || "").trim();
@@ -236,7 +241,7 @@ router.put("/:id", requireAuth, async (req, res) => {
   }
   try {
     const current = await CompletedLog.findById(req.params.id)
-      .select(`percentage recordId submissionType tentativeDate linkedOfaIds ${LOCK_SELECT}`)
+      .select(`percentage recordId submissionType tentativeDate linkedOfaIds directFab ${LOCK_SELECT}`)
       .lean();
     // Only a form that sends the links can fix them, so only that one is checked.
     if (current && update.linkedOfaIds !== undefined) {
@@ -244,6 +249,7 @@ router.put("/:id", requireAuth, async (req, res) => {
         project,
         submissionType,
         tentativeDate: update.tentativeDate ?? !!current.tentativeDate,
+        directFab: update.directFab ?? !!current.directFab,
         requestedIds: update.linkedOfaIds,
         linkedOfaIds: update.linkedOfaIds,
         before: current,
@@ -287,6 +293,7 @@ router.put("/:id", requireAuth, async (req, res) => {
           ...(update.tentativeDate !== undefined ? { tentativeDate: update.tentativeDate } : {}),
           ...(update.transmittalNumber !== undefined ? { transmittalNumber: update.transmittalNumber } : {}),
           ...(update.linkedOfaIds !== undefined ? { linkedOfaIds: update.linkedOfaIds } : {}),
+          ...(update.directFab !== undefined ? { directFab: update.directFab } : {}),
           ...(update.bfaReceivedDate !== undefined ? { bfaReceivedDate: update.bfaReceivedDate } : {}),
         }
       );

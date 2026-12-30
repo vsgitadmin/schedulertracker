@@ -53,9 +53,9 @@ async function projectsByTeam(holidays, rows, forClient) {
   };
 }
 
-/** The submissions due on or after `date` ("YYYY-MM-DD") that belong to this client. */
-async function clientRowsDueFrom(clientName, date) {
-  const { submissions } = await loadClientData(clientName);
+/** The submissions due on or after `date` ("YYYY-MM-DD") on this client login's projects. `viewer`: { clientName, email }. */
+async function clientRowsDueFrom(viewer, date) {
+  const { submissions } = await loadClientData(viewer);
   return submissions.filter((r) => statusEngine.fmtDateOnlyISO(r.dueDate) >= date);
 }
 

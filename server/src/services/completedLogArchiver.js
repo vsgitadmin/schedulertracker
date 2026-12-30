@@ -43,6 +43,7 @@ function sharedFields(record) {
     transmittalNumber: record.transmittalNumber || "",
     bfaReceivedDate: record.bfaReceivedDate || null,
     linkedOfaIds: record.linkedOfaIds || [],
+    directFab: !!record.directFab,
   };
 }
 

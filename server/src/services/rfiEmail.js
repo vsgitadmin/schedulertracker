@@ -6,6 +6,15 @@ const MAX_RECIPIENTS = 20;
 const MAX_SUBJECT = 300;
 const MAX_BODY = 10000;
 
+/** One or more addresses typed with commas, semicolons or spaces between them:
+ * { list: [unique, lowercase], error: why it can't be saved, or null }. */
+function parseEmailList(raw) {
+  const list = [...new Set(String(raw || "").split(/[\s,;]+/).filter(Boolean).map((a) => a.toLowerCase()))];
+  const bad = list.find((a) => !EMAIL_RE.test(a));
+  if (bad) return { list, error: `"${bad}" is not a valid email address.` };
+  return { list, error: list.length > MAX_RECIPIENTS ? `Too many email addresses (${MAX_RECIPIENTS} max).` : null };
+}
+
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** The names of the submissions linked to an RFI, in link order. A completed one may be left only in the Completed Log. */
@@ -47,7 +56,7 @@ async function projectClientName(project, doc) {
   return (await Record.findOne({ project, client: { $nin: [null, ""] } }).select("client").lean())?.client || "";
 }
 
-/** The email as first shown in the preview, addressed to the project's Client Project Manager email,
+/** The email as first shown in the preview, addressed to the project's Client Project Manager email(s),
  * or when that's blank to the client's portal logins that have an email. */
 async function buildRfiEmailDraft(rfi, name) {
   const project = await Project.findOne({ name: rfi.project }).select("client clientProjectManagerEmail").lean();
@@ -69,13 +78,11 @@ async function buildRfiEmailDraft(rfi, name) {
 /** Checks the edited email: { to: [address], subject, body } or { error }. `needRecipient` is off for a
  * request to the admins, who can fill the address in when they approve. */
 function parseRfiEmail(b, { needRecipient }) {
-  const to = [...new Set(String(b?.to || "").split(/[\s,;]+/).filter(Boolean).map((a) => a.toLowerCase()))];
+  const { list: to, error } = parseEmailList(b?.to);
   const subject = String(b?.subject || "").replace(/\s+/g, " ").trim();
   const body = String(b?.body || "").replace(/\r\n/g, "\n").trim();
-  const bad = to.find((a) => !EMAIL_RE.test(a));
-  if (bad) return { error: `"${bad}" is not a valid email address.` };
+  if (error) return { error };
   if (needRecipient && !to.length) return { error: "Enter the client's email address." };
-  if (to.length > MAX_RECIPIENTS) return { error: `Too many recipients (${MAX_RECIPIENTS} max).` };
   if (!subject) return { error: "Subject is required." };
   if (!body) return { error: "The message is empty." };
   if (subject.length > MAX_SUBJECT || body.length > MAX_BODY) return { error: "The subject or message is too long." };
@@ -99,4 +106,4 @@ function toRfiEmailRow(e) {
   };
 }
 
-module.exports = { EMAIL_RE, buildRfiEmailDraft, parseRfiEmail, toRfiEmailRow, rfiEmailName, rfiEmailPdfName, refreshSavedEmail, linkedSubmissionNames };
+module.exports = { parseEmailList, buildRfiEmailDraft, parseRfiEmail, toRfiEmailRow, rfiEmailName, rfiEmailPdfName, refreshSavedEmail, linkedSubmissionNames };

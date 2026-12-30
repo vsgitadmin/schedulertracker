@@ -17,6 +17,7 @@ import SearchableDropdown from "./SearchableDropdown";
 import { JOB_HOLD_NOTICE, JOB_CANCELLED_NOTICE, PROJECT_COMPLETED_NOTICE } from "./ProjectStatusCard";
 import MultiSelectDropdown from "./MultiSelectDropdown";
 import OfaLinkPicker from "./OfaLinkPicker";
+import DirectFabField from "./DirectFabField";
 import { TentativeDateField, TentativeCell, rowClass } from "./TentativeDate";
 import PercentageCell from "./PercentageCell";
 import SwitchToggle from "./SwitchToggle";
@@ -84,7 +85,7 @@ const SORT_COLUMNS = [
   ["billable", "Billable"],
   ["invoice_released", "Invoice"],
 ];
-const EMPTY_FORM = { project: "", submission_name: "", client: "", team: "", submission_type: "", steel_type: "", sub_date: "", due_date: "", tentative_date: false, remarks: "", status_override: "", percentage: 0, billable: "No", invoice_released: "", linked_ofa_ids: [] };
+const EMPTY_FORM = { project: "", submission_name: "", client: "", team: "", submission_type: "", steel_type: "", sub_date: "", due_date: "", tentative_date: false, remarks: "", status_override: "", percentage: 0, billable: "No", invoice_released: "", linked_ofa_ids: [], direct_fab: false };
 
 /** Form state → FormData; linked_ofa_ids (an array) goes over as JSON. */
 function toFormData(form) {
@@ -93,12 +94,13 @@ function toFormData(form) {
   return fd;
 }
 
-/** Changing the project or switching the type to OFA invalidates any linked OFAs. */
+/** Changing the project or switching the type to OFA invalidates any linked OFAs; Direct Fab is for type FAB only. */
 function withProject(f, project) {
   return project === f.project ? f : { ...f, project, linked_ofa_ids: [] };
 }
 function withType(f, submission_type) {
-  return submission_type === "OFA" ? { ...f, submission_type, linked_ofa_ids: [] } : { ...f, submission_type };
+  const next = { ...f, submission_type, direct_fab: submission_type === "FAB" && f.direct_fab };
+  return submission_type === "OFA" ? { ...next, linked_ofa_ids: [] } : next;
 }
 
 /** yyyy-MM-dd in local time, matching what <input type="date"> expects. */
@@ -275,7 +277,7 @@ export default function RecordsDashboard() {
       return;
     }
     // Every non-OFA submission must follow up on at least one completed OFA
-    // or Reapproval, unless its date is tentative (enforced server-side too — POST /api/records).
+    // or Reapproval, unless its date is tentative or it's a Direct Fab (enforced server-side too — POST /api/records).
     if (linkRequired(addForm) && !addForm.linked_ofa_ids.length) {
       toast.error("Link at least one completed OFA or Reapproval of this project.");
       return;
@@ -332,6 +334,7 @@ export default function RecordsDashboard() {
       invoice_released: r.invoice_released || "",
       bfa_received_date: r.bfa_received_date || "",
       linked_ofa_ids: r.linked_ofa_ids || [],
+      direct_fab: !!r.direct_fab,
     });
     setPendingHold(null);
   }
@@ -527,6 +530,9 @@ export default function RecordsDashboard() {
                 <option value="COMPLETED">COMPLETED</option>
               </select>
             </div>
+            {addForm.submission_type === "FAB" && (
+              <DirectFabField checked={addForm.direct_fab} onChange={(v) => setAddForm((f) => ({ ...f, direct_fab: v }))} />
+            )}
             <div className="col-md-3">
               <label className="form-label small mb-1">Remarks</label>
               <input className="form-control" placeholder="Remarks" value={addForm.remarks} onChange={(e) => setAddForm((f) => ({ ...f, remarks: e.target.value }))} />
@@ -723,6 +729,9 @@ export default function RecordsDashboard() {
                   onChange={(e) => setEditForm((f) => ({ ...f, bfa_received_date: e.target.value }))}
                 />
               </div>
+            )}
+            {editForm.submission_type === "FAB" && (
+              <DirectFabField checked={editForm.direct_fab} onChange={(v) => setEditForm((f) => ({ ...f, direct_fab: v }))} />
             )}
             {editForm.submission_type && editForm.submission_type !== "OFA" && (
               <>

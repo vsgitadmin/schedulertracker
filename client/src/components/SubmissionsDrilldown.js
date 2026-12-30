@@ -17,6 +17,7 @@ import StatPill from "./StatPill";
 import PercentageCell from "./PercentageCell";
 import SearchableDropdown from "./SearchableDropdown";
 import OfaLinkPicker from "./OfaLinkPicker";
+import DirectFabField from "./DirectFabField";
 import { TentativeDateField, TentativeCell, rowClass } from "./TentativeDate";
 import SwitchToggle from "./SwitchToggle";
 import TeamHolidayWarning from "./TeamHolidayWarning";
@@ -28,7 +29,7 @@ import { requiresBfa } from "../lib/bfa";
 import { linkNeedsBfa, linkRequired } from "../lib/projectLifecycle";
 
 const SUBMISSION_TYPES = ["OFA", "FAB", "REAPPROVAL", "REVISION", "FOR REVIEW", "FIELD USE"];
-const EMPTY_FORM = { project: "", submission_name: "", client: "", team: "", submission_type: "", sub_date: "", due_date: "", tentative_date: false, remarks: "", status_override: "", percentage: 0, bfa_received_date: "", linked_ofa_ids: [] };
+const EMPTY_FORM = { project: "", submission_name: "", client: "", team: "", submission_type: "", sub_date: "", due_date: "", tentative_date: false, remarks: "", status_override: "", percentage: 0, bfa_received_date: "", linked_ofa_ids: [], direct_fab: false };
 
 /** Replaces both project_submissions.html and client_submissions.html — `by` selects which. */
 export default function SubmissionsDrilldown({ by, name }) {
@@ -196,6 +197,7 @@ export default function SubmissionsDrilldown({ by, name }) {
       percentage: r.percentage ?? 0,
       bfa_received_date: r.bfa_received_date || "",
       linked_ofa_ids: r.linked_ofa_ids || [],
+      direct_fab: !!r.direct_fab,
     });
     setPendingHold(null);
   }
@@ -259,6 +261,7 @@ export default function SubmissionsDrilldown({ by, name }) {
         transmittal_number: editForm.transmittal_number || "",
         bfa_received_date: editForm.bfa_received_date || "",
         linked_ofa_ids: editForm.linked_ofa_ids || [],
+        direct_fab: !!editForm.direct_fab,
       });
       toast.success(res.message || "Submission updated.");
       setEditing(null);
@@ -658,7 +661,7 @@ export default function SubmissionsDrilldown({ by, name }) {
                 value={editForm.submission_type}
                 onChange={(e) => {
                   const t = e.target.value;
-                  setEditForm((f) => ({ ...f, submission_type: t, linked_ofa_ids: t === "OFA" ? [] : f.linked_ofa_ids }));
+                  setEditForm((f) => ({ ...f, submission_type: t, linked_ofa_ids: t === "OFA" ? [] : f.linked_ofa_ids, direct_fab: t === "FAB" && f.direct_fab }));
                 }}
               >
                 {SUBMISSION_TYPES.map((t) => (
@@ -720,6 +723,9 @@ export default function SubmissionsDrilldown({ by, name }) {
                   onChange={(e) => setEditForm((f) => ({ ...f, bfa_received_date: e.target.value }))}
                 />
               </div>
+            )}
+            {editForm.submission_type === "FAB" && (
+              <DirectFabField className="col-md-3" checked={editForm.direct_fab} onChange={(v) => setEditForm((f) => ({ ...f, direct_fab: v }))} />
             )}
             {editForm.submission_type && editForm.submission_type !== "OFA" && (
               <div className="col-12">

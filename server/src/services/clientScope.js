@@ -1,9 +1,12 @@
 /**
  * What a client-role user may see. Their account is linked to one client
- * (User.clientName, a Client master-list name); everything in the client portal
- * (routes/clientPortal.js) is narrowed to that client here, so a row that isn't
- * theirs never reaches the portal:
+ * (User.clientName, a Client master-list name) and, within it, to the projects that
+ * list the login's email as a Client Project Manager Email; everything in the client
+ * portal (routes/clientPortal.js) is narrowed to those here, so a row that isn't
+ * theirs never reaches the portal. `viewer` below is that user: { clientName, email }.
  *
+ * - Email: a project is theirs only when User.email is in its
+ *   Project.clientProjectManagerEmail list. No email, or not listed: no projects.
  * - Projects: those whose Project.client is this client. A project that only
  *   exists as a name on submissions (no Project doc, or one with no client)
  *   counts only when every submission under it is this client's.
@@ -24,9 +27,17 @@ function nameRegex(name) {
   return new RegExp(`^\\s*${String(name).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "i");
 }
 
-/** This client's projects: [{ name, doc }] — `doc` is null for a submission-only project. */
-async function loadClientProjects(clientName) {
-  if (!norm(clientName)) return [];
+/** Whether the project lists this email as a Client Project Manager Email ("a@x.com, b@x.com"). */
+const listsEmail = (doc, email) => String(doc?.clientProjectManagerEmail || "").split(/[\s,;]+/).some((a) => a && norm(a) === norm(email));
+
+/** The viewer's projects: [{ name, doc }]. */
+async function loadClientProjects({ clientName, email }) {
+  if (!norm(clientName) || !norm(email)) return [];
+  return (await loadCompanyProjects(clientName)).filter((p) => listsEmail(p.doc, email));
+}
+
+/** Every project of a client: [{ name, doc }] — `doc` is null for a submission-only project. */
+async function loadCompanyProjects(clientName) {
   const re = nameRegex(clientName);
   const [docs, liveNames, loggedNames] = await Promise.all([
     Project.find({ client: re }).sort({ name: 1 }).lean(),
@@ -67,8 +78,9 @@ function linksVisible(rows, isOwnRow) {
 
 /** Everything the portal shows, as raw docs: { projects, submissions, rfis, changeOrders },
  * plus `logged`, their Completed Log entries. A submission is `archived` when only the log has it. */
-async function loadClientData(clientName) {
-  const projects = await loadClientProjects(clientName);
+async function loadClientData(viewer) {
+  const { clientName } = viewer;
+  const projects = await loadClientProjects(viewer);
   const names = projects.map((p) => p.name);
   if (!names.length) return { projects, submissions: [], logged: [], rfis: [], changeOrders: [] };
 
@@ -106,25 +118,26 @@ function isClientFacingCo(co) {
 }
 
 /** One RFI by id when this client may see it, else null: { rfi, hiddenIds } — hiddenIds
- * are its linked submissions recorded under another client. */
-async function findClientRfi(clientName, id) {
+ * are its linked submissions recorded under another client, or on a project that isn't the viewer's. */
+async function findClientRfi(viewer, id) {
+  const { clientName } = viewer;
   if (!mongoose.isValidObjectId(id)) return null;
   const rfi = await Rfi.findById(id).lean();
   if (!rfi || !isClientFacingRfi(rfi)) return null;
-  const projects = await loadClientProjects(clientName);
-  if (!projects.some((p) => p.name === rfi.project)) return null;
+  const ownProjects = new Set((await loadClientProjects(viewer)).map((p) => p.name));
+  if (!ownProjects.has(rfi.project)) return null;
   const ids = rfi.linkedSubmissionIds || [];
   let hiddenIds = new Set();
   if (ids.length) {
     const [live, logged] = await Promise.all([
-      Record.find({ legacyId: { $in: ids } }).select("legacyId client").lean(),
-      CompletedLog.find({ recordId: { $in: ids } }).select("recordId client").lean(),
+      Record.find({ legacyId: { $in: ids } }).select("legacyId client project").lean(),
+      CompletedLog.find({ recordId: { $in: ids } }).select("recordId client project").lean(),
     ]);
     const liveIds = new Set(live.map((r) => r.legacyId));
-    const rows = [...live, ...logged.filter((e) => !liveIds.has(e.recordId)).map((e) => ({ legacyId: e.recordId, client: e.client }))];
+    const rows = [...live, ...logged.filter((e) => !liveIds.has(e.recordId)).map((e) => ({ legacyId: e.recordId, client: e.client, project: e.project }))];
     const isOwnRow = (r) => !norm(r.client) || norm(r.client) === norm(clientName);
     if (!linksVisible(rows, isOwnRow)(ids)) return null;
-    hiddenIds = new Set(rows.filter((r) => !isOwnRow(r)).map((r) => r.legacyId));
+    hiddenIds = new Set(rows.filter((r) => !isOwnRow(r) || !ownProjects.has(r.project)).map((r) => r.legacyId));
   }
   return { rfi, hiddenIds };
 }

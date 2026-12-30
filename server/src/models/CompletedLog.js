@@ -42,6 +42,7 @@ const completedLogSchema = new mongoose.Schema({
   transmittalNumber: { type: String, default: "" },
   bfaReceivedDate: { type: Date, default: null }, // see Record.bfaReceivedDate
   linkedOfaIds: { type: [Number], default: [] },
+  directFab: { type: Boolean, default: false }, // see Record.directFab
 },
   // `createdAt` above is the archived submission's own created date (a display string, used by
   // targets.js) — so only updatedAt is automatic here; when this entry was made is `archivedAt`.

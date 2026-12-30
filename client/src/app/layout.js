@@ -1,6 +1,7 @@
 import { AuthProvider } from "../lib/AuthContext";
 import { QueryProvider } from "../lib/QueryProvider";
 import { ToastProvider } from "../lib/ToastContext";
+import SourceGuard from "../components/SourceGuard";
 import "./globals.css";
 
 export const metadata = {
@@ -24,6 +25,7 @@ export default function RootLayout({ children }) {
         <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet" />
       </head>
       <body>
+        <SourceGuard />
         <QueryProvider>
           <ToastProvider>
             <AuthProvider>{children}</AuthProvider>

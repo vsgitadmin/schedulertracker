@@ -2,6 +2,9 @@
 import { useEffect, useState } from "react";
 import SearchableDropdown from "./SearchableDropdown";
 
+// MAX_RECIPIENTS in server/src/services/rfiEmail.js.
+const MAX_EMAILS = 20;
+
 /**
  * Add/Edit Project — same modal pattern as ClientModal/CreateRfiModal. The
  * client field is a `strict` SearchableDropdown: it can only ever hold one
@@ -12,7 +15,7 @@ import SearchableDropdown from "./SearchableDropdown";
  * card's own "+ Add project" shortcut so adding one doesn't require
  * re-picking the client from the full list. Job Number and Client Project
  * Manager are optional — they fill the Weekly Status report's header. The
- * PM's email (optional) is who RFI emails to the client are addressed to. PO
+ * PM's emails (optional, one or more; saved as one ", " list) are who RFI emails to the client are addressed to. PO
  * Number (the client's purchase order) is optional too. Team (one of `teams`,
  * optional) is who the project is assigned to: that team can open its detail page.
  */
@@ -22,7 +25,7 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
   const [team, setTeam] = useState("");
   const [jobNumber, setJobNumber] = useState("");
   const [clientPm, setClientPm] = useState("");
-  const [clientPmEmail, setClientPmEmail] = useState("");
+  const [clientPmEmails, setClientPmEmails] = useState([""]); // one per box; always at least one box
   const [poNumber, setPoNumber] = useState("");
   const isEdit = !!initial;
 
@@ -33,7 +36,7 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
       setTeam(initial?.team || "");
       setJobNumber(initial?.job_number || "");
       setClientPm(initial?.client_project_manager || "");
-      setClientPmEmail(initial?.client_project_manager_email || "");
+      setClientPmEmails((initial?.client_project_manager_email || "").split(", "));
       setPoNumber(initial?.po_number || "");
     }
   }, [open, initial, presetClient]);
@@ -43,7 +46,7 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
   function handleSubmit(e) {
     e.preventDefault();
     if (!name.trim() || !client.trim()) return;
-    onSubmit({ name: name.trim(), client: client.trim(), team, job_number: jobNumber.trim(), client_project_manager: clientPm.trim(), client_project_manager_email: clientPmEmail.trim(), po_number: poNumber.trim() });
+    onSubmit({ name: name.trim(), client: client.trim(), team, job_number: jobNumber.trim(), client_project_manager: clientPm.trim(), client_project_manager_email: clientPmEmails.map((e) => e.trim()).filter(Boolean).join(", "), po_number: poNumber.trim() });
   }
 
   return (
@@ -110,11 +113,35 @@ export default function ProjectModal({ open, onClose, onSubmit, submitting, init
                 <label className="form-label small fw-bold">Client Project Manager</label>
                 <input className="form-control" placeholder="e.g. John Smith" value={clientPm} onChange={(e) => setClientPm(e.target.value)} />
               </div>
-              <div className="col-sm-6">
+              <div className="col-12">
                 <label className="form-label small fw-bold">Client Project Manager Email</label>
-                <input type="email" className="form-control" placeholder="e.g. john@client.com" value={clientPmEmail} onChange={(e) => setClientPmEmail(e.target.value)} />
+                {clientPmEmails.map((email, i) => (
+                  <div className="d-flex gap-2 mb-2" key={i}>
+                    <input
+                      type="email"
+                      multiple // so a pasted "a@x.com, b@x.com" is accepted too
+                      className="form-control"
+                      placeholder="e.g. john@client.com"
+                      aria-label={`Client Project Manager Email ${i + 1}`}
+                      autoFocus={i > 0 && !email}
+                      value={email}
+                      onChange={(e) => setClientPmEmails((list) => list.map((x, j) => (j === i ? e.target.value : x)))}
+                    />
+                    {clientPmEmails.length > 1 && (
+                      <button type="button" className="btn btn-outline-danger" aria-label={`Remove email ${i + 1}`} title="Remove" onClick={() => setClientPmEmails((list) => list.filter((_, j) => j !== i))}>
+                        <i className="bi bi-x-lg" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {clientPmEmails.length < MAX_EMAILS && (
+                  <button type="button" className="btn btn-sm btn-outline-primary" disabled={clientPmEmails.some((e) => !e.trim())} onClick={() => setClientPmEmails((list) => [...list, ""])}>
+                    <i className="bi bi-plus-lg" /> Add another email
+                  </button>
+                )}
+                <div className="text-muted small mt-1">RFI emails go to these addresses. A client login sees this project only if its email is listed here.</div>
               </div>
-              <div className="col-sm-6">
+              <div className="col-12">
                 <label className="form-label small fw-bold">PO Number</label>
                 <input className="form-control" placeholder="e.g. PO-12345" value={poNumber} onChange={(e) => setPoNumber(e.target.value)} />
               </div>

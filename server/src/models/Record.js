@@ -77,6 +77,8 @@ const recordSchema = new mongoose.Schema({
   // (FAB/REVISION/REAPPROVAL/...). Always empty on an OFA itself — see
   // resolveLinkedOfaIds in routes/records.js.
   linkedOfaIds: { type: [Number], default: [] },
+  // Type FAB only: fabricated without an OFA, so no link is required (services/ofaLinks.js).
+  directFab: { type: Boolean, default: false },
 },
   { timestamps: true } // createdAt / updatedAt, kept by Mongoose on every write
 );

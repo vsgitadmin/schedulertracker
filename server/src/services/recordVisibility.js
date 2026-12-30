@@ -73,6 +73,7 @@ function rowToRecord(row) {
     type_completed_at: row.typeCompletedAt ? new Date(row.typeCompletedAt).toISOString() : "",
     bfa_received_date: statusEngine.fmtDateOnlyISO(row.bfaReceivedDate),
     linked_ofa_ids: (row.linkedOfaIds || []).map(String),
+    direct_fab: !!row.directFab,
     hold_text: row.hold ? row.hold.text || "" : "",
     hold_image: row.hold ? row.hold.imageFilename || "" : "",
     hold_ts: row.hold && row.hold.ts ? new Date(row.hold.ts).toISOString() : "",
@@ -123,6 +124,7 @@ function completedLogToRow(e) {
     transmittalNumber: e.transmittalNumber,
     bfaReceivedDate: e.bfaReceivedDate,
     linkedOfaIds: e.linkedOfaIds,
+    directFab: e.directFab,
     archived: true,
   };
 }
